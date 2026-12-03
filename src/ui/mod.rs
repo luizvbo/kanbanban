@@ -6,7 +6,8 @@ use crate::app::{App, InputMode};
 use crate::ui::board::draw_board;
 use crate::ui::modals::{
     draw_column_delete_modal, draw_delete_confirmation, draw_detail_view, draw_edit_popup,
-    draw_exit_confirmation, draw_help_popup, draw_input_modal, draw_selector,
+    draw_exit_confirmation, draw_help_popup, draw_input_modal, draw_quit_confirmation,
+    draw_save_conflict, draw_selector,
 };
 use crate::ui::widgets::draw_footer;
 use ratatui::text::{Line, Span};
@@ -75,6 +76,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         InputMode::ColumnNew => draw_input_modal(f, " New Column Title ", &app.prompt_input),
         InputMode::ColumnDelete => draw_column_delete_modal(f, app),
         InputMode::ViewCard => draw_detail_view(f, app),
+        InputMode::QuitConfirmation => draw_quit_confirmation(f),
+        InputMode::SaveConflict => draw_save_conflict(f),
         _ => {}
     }
 }
@@ -90,9 +93,9 @@ mod tests {
     };
 
     fn create_app() -> App {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("kbb.yaml");
-        std::mem::forget(tmp); // keep the temp directory alive for the test
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        drop(tmp);
         let mut app = App::new(path).unwrap();
         // Setup simple state
         app.data.projects[0].name = "Test Project".into();

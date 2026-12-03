@@ -57,6 +57,17 @@ fn create_app() -> (App, tempfile::TempDir) {
     (app, dir)
 }
 
+fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+    let mut content = String::new();
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            content.push(buffer[(x, y)].symbol().chars().next().unwrap_or(' '));
+        }
+        content.push('\n');
+    }
+    content
+}
+
 // ---------- BUG-01: empty `projects` in YAML must not panic ----------
 #[test]
 fn test_load_empty_projects_is_backfilled() {
@@ -415,13 +426,7 @@ fn test_filtered_board_hides_nonmatching_cards() {
     terminal.draw(|f| kanbanban::ui::draw(f, &mut app)).unwrap();
 
     let buffer = terminal.backend().buffer();
-    let mut content = String::new();
-    for y in 0..buffer.area.height {
-        for x in 0..buffer.area.width {
-            content.push(buffer[(x, y)].symbol().chars().next().unwrap_or(' '));
-        }
-        content.push('\n');
-    }
+    let content = buffer_text(buffer);
     assert!(content.contains("BetaTask"), "matching card must render");
     assert!(
         !content.contains("AlphaTask"),
@@ -492,4 +497,322 @@ fn test_soft_wrap_counts_display_width() {
     assert_eq!(soft_wrap("ＡＢＣＤ", 4), vec!["ＡＢ", "ＣＤ"]);
     // A tab counts as 4 columns, forcing subsequent chars onto the next line.
     assert_eq!(soft_wrap("a\tb", 4), vec!["a", "\t", "b"]);
+}
+
+#[test]
+fn test_unknown_yaml_key_is_rejected() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("kbb.yaml");
+    std::fs::write(&path, "projects:\n- name: P\n  columns:\n  - title: C\n    cards:\n    - title: T\n      dueDate: '2026-01-01'\n").unwrap();
+    assert!(KanbanData::load(&path).is_err());
+}
+
+#[test]
+fn test_empty_registries_stay_empty() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("kbb.yaml");
+    std::fs::write(
+        &path,
+        "projects:\n- name: P\n  columns: []\nknown_tags: []\nknown_categories: []\n",
+    )
+    .unwrap();
+    let data = KanbanData::load(&path).unwrap();
+    assert!(data.known_tags.is_empty());
+    assert!(data.known_categories.is_empty());
+}
+
+#[test]
+fn test_multiple_projects_are_rejected() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("kbb.yaml");
+    std::fs::write(
+        &path,
+        "projects:\n- name: A\n  columns: []\n- name: B\n  columns: []\n",
+    )
+    .unwrap();
+    assert!(KanbanData::load(&path).is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn test_save_preserves_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("kbb.yaml");
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    KanbanData::default().save(&path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let new_path = dir.path().join("new.yaml");
+    KanbanData::default().save(&new_path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&new_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn test_category_can_be_cleared() {
+    let (mut app, _dir) = create_app();
+    app.data.projects[0].columns[0].cards.push(Card {
+        category: Some("Work".into()),
+        ..card("T")
+    });
+    app.start_edit_card();
+    app.open_selector(SelectorType::Category);
+    app.selector_state.as_mut().unwrap().selected_items.clear();
+    app.selector_confirm();
+    assert_eq!(app.edit_state.as_ref().unwrap().category, "");
+}
+
+#[test]
+fn test_filtered_vertical_reorder_is_blocked() {
+    let (mut app, _dir) = create_app();
+    let col = &mut app.data.projects[0].columns[0];
+    col.cards.push(card("AVisible"));
+    col.cards.push(card("Hidden"));
+    col.cards.push(card("CVisible"));
+    app.filter_query = "visible".into();
+    app.current_card_idx = 2;
+    app.move_card_up();
+    let titles: Vec<_> = app.data.projects[0].columns[0]
+        .cards
+        .iter()
+        .map(|c| c.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["AVisible", "Hidden", "CVisible"]);
+}
+
+#[test]
+fn test_edit_dirty_tracks_real_changes() {
+    let original = Card {
+        title: "T".into(),
+        category: Some("Work".into()),
+        ..card("x")
+    };
+    let mut state = kanbanban::app::state::EditState::from_card(&original);
+    assert!(!state.is_dirty());
+    state.category.clear();
+    state.title.clear();
+    assert!(state.is_dirty());
+
+    let mut new_state = kanbanban::app::state::EditState::new();
+    assert!(!new_state.is_dirty());
+    new_state.due_date = "2026-01-01".into();
+    assert!(new_state.is_dirty());
+}
+
+#[test]
+fn test_save_failure_is_dirty_and_quit_asks_first() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("missing").join("kbb.yaml");
+    let mut app = App::new(path).unwrap();
+    app.start_new_card();
+    app.edit_state.as_mut().unwrap().title = "Lost".into();
+    app.save_edit();
+    assert!(app.dirty_file);
+    assert!(app.status_is_error);
+    process_event(&mut app, key(KeyCode::Char('q'))).unwrap();
+    assert_eq!(app.mode, InputMode::QuitConfirmation);
+    assert!(!app.should_quit);
+}
+
+#[test]
+fn test_external_change_conflict_can_reload() {
+    let (mut app, dir) = create_app();
+    let path = dir.path().join("kbb.yaml");
+    app.data.save(&path).unwrap();
+    app.file_fingerprint = None;
+    app = App::new(path.clone()).unwrap();
+    std::fs::write(
+        &path,
+        "projects:\n- name: External\n  columns: []\nknown_tags: []\nknown_categories: []\n",
+    )
+    .unwrap();
+    app.prompt_input = "Mine".into();
+    app.confirm_rename_project();
+    assert_eq!(app.mode, InputMode::SaveConflict);
+    app.reload_from_disk();
+    assert_eq!(app.data.projects[0].name, "External");
+    assert!(!app.dirty_file);
+
+    std::fs::write(
+        &path,
+        "projects:\n- name: ExternalAgain\n  columns: []\nknown_tags: []\nknown_categories: []\n",
+    )
+    .unwrap();
+    app.prompt_input = "Mine".into();
+    app.confirm_rename_project();
+    assert_eq!(app.mode, InputMode::SaveConflict);
+    app.overwrite_external_changes();
+    assert_eq!(app.mode, InputMode::Normal);
+    assert!(!app.dirty_file);
+    assert!(std::fs::read_to_string(&path).unwrap().contains("Mine"));
+}
+
+#[test]
+fn test_long_wrapped_detail_bottom_is_normalized_and_tail_visible() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let (mut app, _dir) = create_app();
+    let mut long = card("Long");
+    long.description = format!("{}TAILMARK", "x".repeat(1000));
+    app.data.projects[0].columns[0].cards.push(long);
+    app.open_detail_view();
+    process_event(&mut app, key(KeyCode::Char('G'))).unwrap();
+    assert_eq!(app.view_scroll_y, u16::MAX);
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| kanbanban::ui::draw(f, &mut app)).unwrap();
+
+    assert_ne!(app.view_scroll_y, u16::MAX);
+    assert!(app.view_scroll_y > 0);
+    let buffer = terminal.backend().buffer();
+    let content = buffer_text(buffer);
+    assert!(content.contains("TAILMARK"), "tail must be reachable");
+}
+
+#[test]
+fn test_registry_change_is_dirty_and_cancel_rolls_back() {
+    let (mut app, _dir) = create_app();
+    app.data.projects[0].columns[0].cards.push(card("T"));
+    app.start_edit_card();
+    assert!(!app.is_edit_dirty());
+
+    app.open_selector(SelectorType::Tag);
+    app.selector_delete_item();
+    assert!(
+        app.is_edit_dirty(),
+        "registry deletion is part of the draft"
+    );
+    app.close_selector();
+    app.cancel_edit();
+    assert!(app.data.known_tags.iter().any(|tag| tag.name == "Bug"));
+}
+
+#[test]
+fn test_edit_save_conflict_stays_visible() {
+    let (mut app, dir) = create_app();
+    let path = dir.path().join("kbb.yaml");
+    app.data.projects[0].columns[0].cards.push(card("Mine"));
+    app.data.save(&path).unwrap();
+    app = App::new(path.clone()).unwrap();
+    std::fs::write(
+        &path,
+        "projects:\n- name: External\n  columns: []\nknown_tags: []\nknown_categories: []\n",
+    )
+    .unwrap();
+
+    app.start_edit_card();
+    app.edit_state.as_mut().unwrap().title = "Changed".into();
+    app.save_edit();
+    assert_eq!(app.mode, InputMode::SaveConflict);
+    assert!(app.dirty_file);
+}
+
+#[test]
+fn test_selector_scroll_keeps_selection_visible() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let (mut app, _dir) = create_app();
+    app.data.known_tags = (0..30)
+        .map(|i| Tag {
+            name: format!("Tag{i:02}"),
+            color: None,
+        })
+        .collect();
+    app.data.projects[0].columns[0].cards.push(card("T"));
+    app.start_edit_card();
+    app.open_selector(SelectorType::Tag);
+    app.selector_state.as_mut().unwrap().current_index = 20;
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| kanbanban::ui::draw(f, &mut app)).unwrap();
+
+    let buffer = terminal.backend().buffer();
+    let content = buffer_text(buffer);
+    assert!(
+        content.contains("Tag20"),
+        "selected item must remain visible"
+    );
+}
+
+#[test]
+fn test_save_error_is_visible_while_filter_is_active() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("missing").join("kbb.yaml");
+    let mut app = App::new(path).unwrap();
+    app.filter_query = "active".into();
+    app.start_new_card();
+    app.edit_state.as_mut().unwrap().title = "Unsaved".into();
+    app.save_edit();
+    assert!(app.status_is_error);
+
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| kanbanban::ui::draw(f, &mut app)).unwrap();
+    let content = buffer_text(terminal.backend().buffer());
+    assert!(content.contains("Error saving"));
+}
+
+#[test]
+fn test_missing_and_empty_files_load_default_board() {
+    let dir = tempdir().unwrap();
+    let missing = dir.path().join("missing.yaml");
+    assert!(!KanbanData::load(&missing).unwrap().projects.is_empty());
+
+    let empty = dir.path().join("empty.yaml");
+    std::fs::write(&empty, "").unwrap();
+    assert!(!KanbanData::load(&empty).unwrap().projects.is_empty());
+}
+
+#[test]
+#[cfg(unix)]
+fn test_save_does_not_follow_fixed_tmp_symlink() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("kbb.yaml");
+    let victim = dir.path().join("victim");
+    std::fs::write(&victim, "do not overwrite").unwrap();
+    symlink(&victim, dir.path().join("kbb.yaml.tmp")).unwrap();
+
+    KanbanData::default().save(&path).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "do not overwrite"
+    );
+    assert!(
+        dir.path()
+            .join("kbb.yaml.tmp")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn test_word_wrapped_detail_bottom_shows_tail() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let (mut app, _dir) = create_app();
+    let mut long = card("Long");
+    long.description = format!("{}TAILMARK", "hello world ".repeat(120));
+    app.data.projects[0].columns[0].cards.push(long);
+    app.open_detail_view();
+    process_event(&mut app, key(KeyCode::Char('G'))).unwrap();
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| kanbanban::ui::draw(f, &mut app)).unwrap();
+
+    let content = buffer_text(terminal.backend().buffer());
+    assert!(
+        content.contains("TAILMARK"),
+        "word-wrapped tail must be visible"
+    );
 }

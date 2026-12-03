@@ -6,7 +6,13 @@ use crate::app::{App, InputMode};
 /// Reacts to keyboard input when the app is in 'Normal' mode (navigating the board).
 pub fn handle_normal(app: &mut App, key: KeyEvent) {
     match key.code {
-        KeyCode::Char('q') => app.quit(),
+        KeyCode::Char('q') => {
+            if app.dirty_file {
+                app.mode = InputMode::QuitConfirmation;
+            } else {
+                app.quit();
+            }
+        }
         // Shift+Arrows for movement
         KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => app.move_card_down(),
         KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => app.move_card_up(),
@@ -146,7 +152,7 @@ pub fn handle_editing(app: &mut App, key: KeyEvent) {
                     state.is_editing_field = false;
                     state.description_edit_mode = false;
                 }
-            } else if !app.is_edit_empty() {
+            } else if app.is_edit_dirty() {
                 app.trigger_exit_modal();
             } else {
                 app.cancel_edit();
@@ -218,6 +224,24 @@ pub fn handle_editing(app: &mut App, key: KeyEvent) {
             app.edit_input_char(c);
         }
 
+        _ => {}
+    }
+}
+
+pub fn handle_quit_confirmation(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => app.retry_save_and_quit(),
+        KeyCode::Char('d') | KeyCode::Char('D') => app.quit(),
+        KeyCode::Esc => app.mode = InputMode::Normal,
+        _ => {}
+    }
+}
+
+pub fn handle_save_conflict(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Char('o') | KeyCode::Char('O') => app.overwrite_external_changes(),
+        KeyCode::Char('r') | KeyCode::Char('R') => app.reload_from_disk(),
+        KeyCode::Esc => app.mode = InputMode::Normal,
         _ => {}
     }
 }

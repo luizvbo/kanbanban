@@ -227,7 +227,12 @@ pub fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         .add_modifier(Modifier::BOLD);
 
     // 1. Determine Middle Content (Status or Filter)
-    let (content, style) = if app.mode == InputMode::Filter || !app.filter_query.is_empty() {
+    let (content, style) = if app.status_is_error {
+        (
+            format!(" {} ", app.status_message.as_deref().unwrap_or("Error")),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )
+    } else if app.mode == InputMode::Filter || !app.filter_query.is_empty() {
         (
             format!(" FILTER: {} ", app.filter_query),
             Style::default()

@@ -3,18 +3,19 @@ pub mod modes;
 use crate::app::{App, InputMode};
 use crate::handler::modes::{
     handle_column_delete, handle_column_project_rename, handle_delete_confirmation, handle_editing,
-    handle_exiting_modal, handle_filter, handle_help, handle_normal, handle_selector,
-    handle_view_card,
+    handle_exiting_modal, handle_filter, handle_help, handle_normal, handle_quit_confirmation,
+    handle_save_conflict, handle_selector, handle_view_card,
 };
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyEventKind};
 
-pub fn handle_events(app: &mut App) -> Result<()> {
+pub fn handle_events(app: &mut App) -> Result<bool> {
     if event::poll(std::time::Duration::from_millis(50))? {
         let event = event::read()?;
         process_event(app, event)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 pub fn process_event(app: &mut App, event: Event) -> Result<()> {
@@ -34,6 +35,8 @@ pub fn process_event(app: &mut App, event: Event) -> Result<()> {
                 handle_column_project_rename(app, key)
             }
             InputMode::ColumnDelete => handle_column_delete(app, key),
+            InputMode::QuitConfirmation => handle_quit_confirmation(app, key),
+            InputMode::SaveConflict => handle_save_conflict(app, key),
         }
     }
     Ok(())
@@ -50,9 +53,9 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     fn create_app() -> App {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("kbb.yaml");
-        std::mem::forget(tmp); // keep the temp directory alive for the test
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        drop(tmp);
         let mut app = App::new(path).unwrap();
 
         // Force clean state regardless of file load result

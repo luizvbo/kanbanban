@@ -25,13 +25,7 @@ pub fn soft_wrap(text: &str, max_width: usize) -> Vec<String> {
             continue;
         }
 
-        // Terminal display width (tabs = 4, wide chars = 2, control = 0)
-        // so wrapping matches what the terminal actually renders.
-        let w = if c == '\t' {
-            4
-        } else {
-            unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
-        };
+        let w = crate::app::state::char_width(c);
 
         // Check if adding this character exceeds the width
         if current_width + w > max_width {
@@ -193,7 +187,7 @@ pub fn draw_exit_confirmation(f: &mut Frame) {
     f.render_widget(paragraph, area);
 }
 
-pub fn draw_detail_view(f: &mut Frame, app: &App) {
+pub fn draw_detail_view(f: &mut Frame, app: &mut App) {
     let area = centered_rect(80, 80, f.area());
     f.render_widget(Clear, area);
 
@@ -273,18 +267,16 @@ pub fn draw_detail_view(f: &mut Frame, app: &App) {
     // 4. Separator
     f.render_widget(Block::default().borders(Borders::BOTTOM), chunks[3]);
 
-    // 5. Description
-    // Clamp the scroll offset to the content: scrolling past the last line
-    // (e.g. after 'G' sets u16::MAX) would render a blank viewport.
-    let markdown = parse_markdown(&card.description);
-    let max_scroll = (markdown.lines.len() as u16).saturating_sub(chunks[4].height);
-    let scroll_y = app.view_scroll_y.min(max_scroll);
-    f.render_widget(
-        Paragraph::new(markdown)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll_y, 0)),
-        chunks[4],
-    );
+    // 5. Description. Ratatui scrolls by skipping lines rather than clamping,
+    // so normalize the sentinel used by G/End against the wrapped height.
+    let description = card.description.clone();
+    let markdown = parse_markdown(&description);
+    let width = chunks[4].width.max(1);
+    let paragraph = Paragraph::new(markdown).wrap(Wrap { trim: false });
+    let visual_lines = paragraph.line_count(width) as u16;
+    let max_scroll = visual_lines.saturating_sub(chunks[4].height);
+    app.view_scroll_y = app.view_scroll_y.min(max_scroll);
+    f.render_widget(paragraph.scroll((app.view_scroll_y, 0)), chunks[4]);
 
     // 6. Footer
     f.render_widget(
@@ -403,6 +395,11 @@ pub fn draw_selector(f: &mut Frame, app: &App) {
             )));
         }
 
+        let height = chunks[1].height as usize;
+        let start = selector
+            .current_index
+            .saturating_sub(height.saturating_sub(1));
+        let items: Vec<ListItem> = items.into_iter().skip(start).collect();
         f.render_widget(List::new(items), chunks[1]);
 
         // 3. Footer Instructions
@@ -581,6 +578,56 @@ pub fn draw_edit_popup(f: &mut Frame, app: &mut App) {
             }
         }
     }
+}
+
+pub fn draw_quit_confirmation(f: &mut Frame) {
+    let area = centered_rect(45, 22, f.area());
+    f.render_widget(Clear, area);
+    let text = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "Changes are not saved to disk.",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from("[Y] Retry save and quit"),
+        Line::from("[D] Discard and quit"),
+        Line::from("[Esc] Cancel"),
+    ];
+    f.render_widget(
+        Paragraph::new(text).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Unsaved Changes ")
+                .border_style(Style::default().fg(Color::Red)),
+        ),
+        area,
+    );
+}
+
+pub fn draw_save_conflict(f: &mut Frame) {
+    let area = centered_rect(55, 28, f.area());
+    f.render_widget(Clear, area);
+    let text = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "The board file changed outside kbb.",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from("[O] Overwrite the file with this board"),
+        Line::from("[R] Reload the file and discard this board"),
+        Line::from("[Esc] Cancel"),
+    ];
+    f.render_widget(
+        Paragraph::new(text).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Save Conflict ")
+                .border_style(Style::default().fg(Color::Yellow)),
+        ),
+        area,
+    );
 }
 
 pub fn draw_help_popup(f: &mut Frame, app: &App) {

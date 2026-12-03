@@ -4,7 +4,7 @@ use unicode_width::UnicodeWidthChar;
 /// Terminal display width of a single character.
 /// Tabs expand to 4 columns; control characters take no space;
 /// wide (CJK/emoji) characters take 2 columns.
-fn char_width(c: char) -> usize {
+pub(crate) fn char_width(c: char) -> usize {
     if c == '\t' {
         4
     } else {
@@ -80,6 +80,9 @@ pub struct EditState {
     pub tags: Vec<Tag>,
     pub due_date: String,
     pub description: String,
+    pub original_card: Option<Card>,
+    pub known_tags_snapshot: Vec<Tag>,
+    pub known_categories_snapshot: Vec<Tag>,
     pub focused_field: EditField,
     pub is_new_card: bool,
     pub cursor_position: usize,
@@ -105,6 +108,9 @@ impl EditState {
             tags: card.tags.clone(),
             due_date: card.due_date.clone().unwrap_or_default(),
             description: card.description.clone(),
+            original_card: Some(card.clone()),
+            known_tags_snapshot: Vec::new(),
+            known_categories_snapshot: Vec::new(),
             focused_field: EditField::Title,
             is_new_card: false,
             cursor_position: card.title.len(),
@@ -122,6 +128,9 @@ impl EditState {
             tags: Vec::new(),
             due_date: String::new(),
             description: String::new(),
+            original_card: None,
+            known_tags_snapshot: Vec::new(),
+            known_categories_snapshot: Vec::new(),
             focused_field: EditField::Title,
             is_new_card: true,
             cursor_position: 0,
@@ -132,31 +141,43 @@ impl EditState {
         }
     }
 
-    /// Converts the current "draft" back into a Card struct for persistence.
-    pub fn into_card(self) -> Card {
+    /// Converts the current "draft" into a Card without consuming it.
+    pub fn as_card(&self) -> Card {
         Card {
             title: if self.title.is_empty() {
                 "Untitled".into()
             } else {
-                self.title
+                self.title.clone()
             },
             category: if self.category.is_empty() {
                 None
             } else {
-                Some(self.category)
+                Some(self.category.clone())
             },
-            description: self.description,
-            tags: self.tags,
+            description: self.description.clone(),
+            tags: self.tags.clone(),
             due_date: if self.due_date.is_empty() {
                 None
             } else {
-                Some(self.due_date)
+                Some(self.due_date.clone())
             },
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.title.trim().is_empty() && self.description.trim().is_empty() && self.tags.is_empty()
+    /// Converts the current "draft" back into a Card struct for persistence.
+    pub fn into_card(self) -> Card {
+        self.as_card()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        if let Some(original) = &self.original_card {
+            return self.as_card() != *original;
+        }
+        !self.title.trim().is_empty()
+            || !self.description.trim().is_empty()
+            || !self.category.trim().is_empty()
+            || !self.due_date.trim().is_empty()
+            || !self.tags.is_empty()
     }
 
     /// Ensures `cursor_position` is within bounds and on a UTF-8 char

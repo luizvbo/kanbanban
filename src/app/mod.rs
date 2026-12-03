@@ -3,6 +3,7 @@ pub mod state;
 use crate::app::state::{EditField, EditState, SelectorState, SelectorType};
 use crate::domain::kanban::{Column, KanbanData, Project, Tag};
 use anyhow::Result;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -18,6 +19,12 @@ fn build_editor_command(editor: &str, file: &std::path::Path) -> Option<std::pro
     let mut cmd = std::process::Command::new(program);
     cmd.args(parts).arg(file);
     Some(cmd)
+}
+
+fn editor_exited_successfully(editor: &str, file: &std::path::Path) -> bool {
+    build_editor_command(editor, file)
+        .and_then(|mut command| command.status().ok())
+        .is_some_and(|status| status.success())
 }
 
 /// Creates the temporary markdown file handed to the external editor.
@@ -38,19 +45,21 @@ fn create_secure_temp_file(initial_content: &str) -> Option<(PathBuf, std::fs::F
             std::process::id(),
             unique
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_file)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp_file) {
             Ok(mut file) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                if file.write_all(initial_content.as_bytes()).is_ok() {
+                    return Some((temp_file, file));
                 }
-                let _ = file.write_all(initial_content.as_bytes());
-                return Some((temp_file, file));
+                drop(file);
+                let _ = std::fs::remove_file(&temp_file);
+                temp_file.pop();
             }
             Err(_) => {
                 temp_file.pop();
@@ -89,6 +98,10 @@ pub enum InputMode {
     ViewCard,
     /// Search/Filter mode
     Filter,
+    /// Confirming quit while the disk copy is unsaved
+    QuitConfirmation,
+    /// The file changed outside the app
+    SaveConflict,
 }
 
 /// The central state controller of the application.
@@ -116,6 +129,12 @@ pub struct App {
     pub view_scroll_y: u16,
     /// Flag to force a full terminal clear (e.g., after returning from Vim)
     pub should_redraw: bool,
+    /// True when memory contains changes not written to disk
+    pub dirty_file: bool,
+    /// True when the status message is an error that must stay visible
+    pub status_is_error: bool,
+    /// Hash of the file contents after load or the last successful save
+    pub file_fingerprint: Option<u64>,
 
     // --- Navigation State (Pointer Indices) ---
     /// We use indices instead of references to the data because Rust's
@@ -143,6 +162,7 @@ impl App {
     /// If the file doesn't exist, it initializes with default Kanban board structure.
     pub fn new(filepath: PathBuf) -> Result<Self> {
         let data = KanbanData::load(&filepath)?;
+        let file_fingerprint = Self::fingerprint_path(&filepath);
         Ok(Self {
             data,
             filepath,
@@ -160,6 +180,9 @@ impl App {
             filter_query: String::new(),
             view_scroll_y: 0,
             should_redraw: false,
+            dirty_file: false,
+            status_is_error: false,
+            file_fingerprint,
         })
     }
 
@@ -181,17 +204,89 @@ impl App {
         &mut self.data.projects[self.current_project_idx]
     }
 
+    fn fingerprint_bytes(bytes: &[u8]) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn fingerprint_path(path: &PathBuf) -> Option<u64> {
+        std::fs::read(path)
+            .ok()
+            .map(|b| Self::fingerprint_bytes(&b))
+    }
+
+    fn disk_changed(&self) -> bool {
+        Self::fingerprint_path(&self.filepath) != self.file_fingerprint
+    }
+
+    fn set_status(&mut self, message: String, is_error: bool) {
+        self.status_message = Some(message);
+        self.status_time = Some(Instant::now());
+        self.status_is_error = is_error;
+    }
+
     /// Serializes current state to the YAML file and updates the UI status message.
-    pub fn save_with_feedback(&mut self) {
+    /// Returns true only when the disk copy is up to date.
+    pub fn save_with_feedback(&mut self) -> bool {
+        self.save_with_feedback_inner(false)
+    }
+
+    fn save_with_feedback_forced(&mut self) -> bool {
+        self.save_with_feedback_inner(true)
+    }
+
+    fn save_with_feedback_inner(&mut self, overwrite_external: bool) -> bool {
+        self.dirty_file = true;
+        if !overwrite_external && self.disk_changed() {
+            self.set_status(
+                "Error saving: board file changed outside kbb".to_string(),
+                true,
+            );
+            self.mode = InputMode::SaveConflict;
+            return false;
+        }
+
         match self.data.save(&self.filepath) {
             Ok(_) => {
-                self.status_message = Some("Saved successfully".to_string());
-                self.status_time = Some(Instant::now());
+                self.file_fingerprint = Self::fingerprint_path(&self.filepath);
+                self.dirty_file = false;
+                self.set_status("Saved successfully".to_string(), false);
+                true
             }
             Err(e) => {
-                self.status_message = Some(format!("Error saving: {}", e));
-                self.status_time = Some(Instant::now());
+                self.set_status(format!("Error saving: {}", e), true);
+                false
             }
+        }
+    }
+
+    pub fn overwrite_external_changes(&mut self) {
+        if self.save_with_feedback_forced() {
+            self.mode = InputMode::Normal;
+        }
+    }
+
+    pub fn reload_from_disk(&mut self) {
+        match KanbanData::load(&self.filepath) {
+            Ok(data) => {
+                self.data = data;
+                self.file_fingerprint = Self::fingerprint_path(&self.filepath);
+                self.dirty_file = false;
+                self.current_col_idx = 0;
+                self.current_card_idx = 0;
+                self.edit_state = None;
+                self.selector_state = None;
+                self.mode = InputMode::Normal;
+                self.set_status("Reloaded from disk".to_string(), false);
+            }
+            Err(e) => self.set_status(format!("Error reloading: {}", e), true),
+        }
+    }
+
+    pub fn retry_save_and_quit(&mut self) {
+        if self.save_with_feedback() {
+            self.should_quit = true;
         }
     }
 
@@ -376,8 +471,7 @@ impl App {
             if let Some(state) = &self.edit_state
                 && state.focused_field != EditField::Description
             {
-                self.status_message = Some("Focus Description to open editor".to_string());
-                self.status_time = Some(Instant::now());
+                self.set_status("Focus Description to open editor".to_string(), false);
                 return;
             }
         } else if self.mode != InputMode::ViewCard {
@@ -400,8 +494,7 @@ impl App {
         };
 
         let Some((temp_file, file)) = create_secure_temp_file(&initial_content) else {
-            self.status_message = Some("Failed to create temp file".into());
-            self.status_time = Some(Instant::now());
+            self.set_status("Failed to create temp file".into(), false);
             return;
         };
         drop(file);
@@ -417,17 +510,15 @@ impl App {
             let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
             let _ = crossterm::terminal::disable_raw_mode();
             let _ = execute!(std::io::stdout(), LeaveAlternateScreen, cursor::Show);
-            let spawn_result =
-                build_editor_command(&editor, &temp_file).and_then(|mut c| c.status().ok());
+            let success = editor_exited_successfully(&editor, &temp_file);
             let _ = execute!(std::io::stdout(), EnterAlternateScreen, cursor::Hide);
             let _ = crossterm::terminal::enable_raw_mode();
 
             // Signal main loop to clear artifacts
             self.should_redraw = true;
 
-            if spawn_result.is_none() {
-                self.status_message = Some(format!("Failed to launch editor: {editor}"));
-                self.status_time = Some(Instant::now());
+            if !success {
+                self.set_status(format!("Editor failed or was aborted: {editor}"), false);
                 let _ = std::fs::remove_file(&temp_file);
                 return;
             }
@@ -444,22 +535,25 @@ impl App {
         }
 
         // Read updated content back into the app state
-        if let Ok(content) = std::fs::read_to_string(&temp_file) {
-            if self.mode == InputMode::Editing {
-                if let Some(state) = &mut self.edit_state {
-                    state.description = content;
-                    state.cursor_position = state.description.len();
-                }
-            } else {
-                let idx = self.current_card_idx;
-                let col_idx = self.current_col_idx;
-                if let Some(col) = self.current_project_mut().columns.get_mut(col_idx)
-                    && let Some(card) = col.cards.get_mut(idx)
-                {
-                    card.description = content;
-                    self.save_with_feedback();
+        match std::fs::read_to_string(&temp_file) {
+            Ok(content) => {
+                if self.mode == InputMode::Editing {
+                    if let Some(state) = &mut self.edit_state {
+                        state.description = content;
+                        state.cursor_position = state.description.len();
+                    }
+                } else {
+                    let idx = self.current_card_idx;
+                    let col_idx = self.current_col_idx;
+                    if let Some(col) = self.current_project_mut().columns.get_mut(col_idx)
+                        && let Some(card) = col.cards.get_mut(idx)
+                    {
+                        card.description = content;
+                        self.save_with_feedback();
+                    }
                 }
             }
+            Err(_) => self.set_status("Failed to read editor output".into(), false),
         }
         let _ = std::fs::remove_file(temp_file);
     }
@@ -484,7 +578,9 @@ impl App {
             self.current_card_idx = 0;
             self.save_with_feedback();
         }
-        self.mode = InputMode::Normal;
+        if self.mode != InputMode::SaveConflict {
+            self.mode = InputMode::Normal;
+        }
     }
 
     pub fn start_rename_column(&mut self) {
@@ -504,7 +600,9 @@ impl App {
                 self.save_with_feedback();
             }
         }
-        self.mode = InputMode::Normal;
+        if self.mode != InputMode::SaveConflict {
+            self.mode = InputMode::Normal;
+        }
     }
 
     pub fn trigger_delete_column(&mut self) {
@@ -532,7 +630,9 @@ impl App {
             self.current_card_idx = 0;
             self.save_with_feedback();
         }
-        self.mode = InputMode::Normal;
+        if self.mode != InputMode::SaveConflict {
+            self.mode = InputMode::Normal;
+        }
     }
 
     pub fn move_column_left(&mut self) {
@@ -568,7 +668,9 @@ impl App {
             self.current_project_mut().name = name;
             self.save_with_feedback();
         }
-        self.mode = InputMode::Normal;
+        if self.mode != InputMode::SaveConflict {
+            self.mode = InputMode::Normal;
+        }
     }
 
     // --- Card Movement Logic ---
@@ -611,6 +713,10 @@ impl App {
     }
 
     pub fn move_card_up(&mut self) {
+        if !self.filter_query.is_empty() {
+            self.set_status("Clear the filter before reordering cards".into(), false);
+            return;
+        }
         if !self.selected_card_visible() {
             return;
         }
@@ -628,6 +734,10 @@ impl App {
     }
 
     pub fn move_card_down(&mut self) {
+        if !self.filter_query.is_empty() {
+            self.set_status("Clear the filter before reordering cards".into(), false);
+            return;
+        }
         if !self.selected_card_visible() {
             return;
         }
@@ -685,11 +795,9 @@ impl App {
             self.snap_selection_to_visible();
             self.save_with_feedback();
         }
-        self.mode = InputMode::Normal;
-    }
-
-    pub fn delete_current_card(&mut self) {
-        self.confirm_delete();
+        if self.mode != InputMode::SaveConflict {
+            self.mode = InputMode::Normal;
+        }
     }
 
     pub fn cancel_delete(&mut self) {
@@ -702,11 +810,13 @@ impl App {
         // A card has nowhere to go when the project has no columns:
         // opening the editor would just panic on save.
         if self.current_project().columns.is_empty() {
-            self.status_message = Some("Create a column first (press 'c')".into());
-            self.status_time = Some(Instant::now());
+            self.set_status("Create a column first (press 'c')".into(), false);
             return;
         }
-        self.edit_state = Some(EditState::new());
+        let mut state = EditState::new();
+        state.known_tags_snapshot = self.data.known_tags.clone();
+        state.known_categories_snapshot = self.data.known_categories.clone();
+        self.edit_state = Some(state);
         self.mode = InputMode::Editing;
     }
 
@@ -725,13 +835,19 @@ impl App {
             return;
         }
         if let Some(card) = col.cards.get(self.current_card_idx) {
-            self.edit_state = Some(EditState::from_card(card));
+            let mut state = EditState::from_card(card);
+            state.known_tags_snapshot = self.data.known_tags.clone();
+            state.known_categories_snapshot = self.data.known_categories.clone();
+            self.edit_state = Some(state);
             self.mode = InputMode::Editing;
         }
     }
 
     pub fn cancel_edit(&mut self) {
-        self.edit_state = None;
+        if let Some(state) = self.edit_state.take() {
+            self.data.known_tags = state.known_tags_snapshot;
+            self.data.known_categories = state.known_categories_snapshot;
+        }
         self.mode = InputMode::Normal;
     }
 
@@ -770,11 +886,17 @@ impl App {
             }
             self.save_with_feedback();
         }
-        self.mode = InputMode::Normal;
+        if self.mode != InputMode::SaveConflict {
+            self.mode = InputMode::Normal;
+        }
     }
 
-    pub fn is_edit_empty(&self) -> bool {
-        self.edit_state.as_ref().is_none_or(|s| s.is_empty())
+    pub fn is_edit_dirty(&self) -> bool {
+        self.edit_state.as_ref().is_some_and(|state| {
+            state.is_dirty()
+                || state.known_tags_snapshot != self.data.known_tags
+                || state.known_categories_snapshot != self.data.known_categories
+        })
     }
 
     pub fn get_focused_field(&self) -> Option<EditField> {
@@ -782,14 +904,6 @@ impl App {
     }
 
     // --- Delegation to EditState ---
-
-    pub fn toggle_description_edit(&mut self) {
-        if let Some(state) = &mut self.edit_state
-            && state.focused_field == EditField::Description
-        {
-            state.description_edit_mode = !state.description_edit_mode;
-        }
-    }
 
     pub fn edit_input_char(&mut self, c: char) {
         if let Some(state) = &mut self.edit_state {
@@ -1020,8 +1134,7 @@ impl App {
     }
 
     pub fn confirm_exit_discard(&mut self) {
-        self.edit_state = None;
-        self.mode = InputMode::Normal;
+        self.cancel_edit();
         self.previous_mode = None;
     }
 
@@ -1089,12 +1202,12 @@ impl App {
         {
             match selector.mode {
                 SelectorType::Tag => {
-                    // Reconstruct Tag objects with colors
+                    // Keep deliberate card-level color overrides. Newly selected
+                    // registry tags inherit their color instead of freezing a copy.
                     let mut new_tags = Vec::new();
                     for name in &selector.selected_items {
-                        let color = self
-                            .data
-                            .known_tags
+                        let color = edit_state
+                            .tags
                             .iter()
                             .find(|t| t.name == *name)
                             .and_then(|t| t.color.clone());
@@ -1122,6 +1235,8 @@ impl App {
                             });
                         }
                         edit_state.category = name;
+                    } else {
+                        edit_state.category.clear();
                     }
                 }
             }
@@ -1186,10 +1301,12 @@ impl App {
                     }
                 }
                 SelectorType::Category => {
-                    s.selected_items.clear(); // Single select
-                    s.selected_items.push(item.name.clone());
-                    // Optional: Close immediately on category select?
-                    // Let's keep it open to allow changing mind, consistent with tags.
+                    if s.selected_items.iter().any(|x| x == &item.name) {
+                        s.selected_items.clear();
+                    } else {
+                        s.selected_items.clear(); // Single select
+                        s.selected_items.push(item.name.clone());
+                    }
                 }
             }
         }
@@ -1308,9 +1425,9 @@ mod tests {
 
     // Helper to create a test app in memory
     fn create_test_app() -> App {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("kbb.yaml");
-        std::mem::forget(tmp); // keep the temp directory alive for the test
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        drop(tmp);
         let mut app = App::new(path).unwrap();
         // Clear default data for clean testing
         app.data.projects[0].columns.clear();
@@ -1522,7 +1639,7 @@ mod tests {
         );
 
         // 4. Description Editing
-        app.toggle_description_edit(); // Enter edit mode
+        app.edit_state.as_mut().unwrap().description_edit_mode = true;
         app.edit_input_char('A');
         app.edit_input_char('\n');
         app.edit_input_char('B');
@@ -1799,9 +1916,9 @@ mod tests {
         app.edit_input_char('\r'); // Should become \n
         assert_eq!(app.edit_state.as_ref().unwrap().description, "\n");
 
-        // 3. Test delete_current_card on empty column (Guard clause)
+        // 3. Test confirm_delete on empty column (Guard clause)
         app.data.projects[0].columns[0].cards.clear();
-        app.delete_current_card(); // Should not panic
+        app.confirm_delete(); // Should not panic
 
         // 4. Test confirm_delete_column on empty project (Guard clause)
         app.data.projects[0].columns.clear();
@@ -1843,6 +1960,14 @@ mod tests {
 
         // Empty EDITOR must not panic
         assert!(build_editor_command("   ", path).is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_editor_nonzero_exit_is_failure() {
+        let path = std::path::Path::new("scratch.md");
+        assert!(!editor_exited_successfully("false", path));
+        assert!(editor_exited_successfully("true", path));
     }
 
     #[test]

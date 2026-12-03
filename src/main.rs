@@ -14,36 +14,10 @@ use kanbanban::app::App;
 use kanbanban::handler;
 use kanbanban::ui;
 
-/// Directory for rolling log files. Logs go to the XDG state dir (or
-/// ~/.local/state) instead of `./logs`, so running `kbb` doesn't litter
-/// the current working directory.
-fn log_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
-        return PathBuf::from(dir).join("kanbanban");
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/state/kanbanban");
-    }
-    std::env::temp_dir().join("kanbanban")
-}
-
 fn main() -> Result<()> {
-    // --- Setup Logging ---
-    let log_dir = log_dir();
-    let _ = std::fs::create_dir_all(&log_dir);
-    let file_appender = tracing_appender::rolling::daily(log_dir, "kanbanban.log");
-    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
-
-    tracing_subscriber::fmt()
-        .with_writer(non_blocking)
-        .with_ansi(false)
-        .init();
-
-    // Hook panics to log them
+    // Restore the terminal before crashing so the user sees the normal panic message.
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        tracing::error!("Panic occurred: {:?}", info);
-        // Restore terminal before crashing so user sees the error
         let _ = disable_raw_mode();
         let _ = execute!(stdout(), LeaveAlternateScreen);
         default_panic(info);
@@ -84,16 +58,35 @@ fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
 ) -> Result<()> {
+    let mut redraw = true;
     loop {
-        terminal.draw(|f| {
-            ui::draw(f, app);
-        })?;
+        if redraw {
+            terminal.draw(|f| {
+                ui::draw(f, app);
+            })?;
+            redraw = false;
+        }
 
-        handler::handle_events(app)?;
+        if handler::handle_events(app)? {
+            redraw = true;
+        }
+
+        // Clear expired success messages once. Errors stay visible and need
+        // no timer.
+        if !app.status_is_error
+            && app
+                .status_time
+                .is_some_and(|time| time.elapsed().as_secs() >= 3)
+        {
+            app.status_message = None;
+            app.status_time = None;
+            redraw = true;
+        }
 
         if app.should_redraw {
             terminal.clear()?;
             app.should_redraw = false;
+            redraw = true;
         }
 
         if app.should_quit {
