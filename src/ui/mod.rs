@@ -92,10 +92,9 @@ mod tests {
         ui::{draw, widgets::centered_fixed_rect},
     };
 
-    fn create_app() -> App {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let path = tmp.path().to_path_buf();
-        drop(tmp);
+    fn create_app() -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kbb.yaml");
         let mut app = App::new(path).unwrap();
         // Setup simple state
         app.data.projects[0].name = "Test Project".into();
@@ -109,7 +108,7 @@ mod tests {
             tags: vec![],
             due_date: None,
         });
-        app
+        (app, dir)
     }
 
     // Helper to search buffer for string
@@ -131,7 +130,7 @@ mod tests {
     fn test_draw_main_board() {
         let backend = TestBackend::new(100, 20);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
 
         terminal.draw(|f| draw(f, &mut app)).unwrap();
 
@@ -153,7 +152,7 @@ mod tests {
     fn test_draw_help_popup() {
         let backend = TestBackend::new(100, 40); // Increased height for larger help menu
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
         app.mode = InputMode::Help;
 
         terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -168,7 +167,7 @@ mod tests {
     fn test_draw_edit_modal() {
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
         app.start_new_card(); // Enters Editing mode
 
         terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -184,7 +183,7 @@ mod tests {
     fn test_draw_all_modals() {
         let backend = TestBackend::new(100, 40);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
 
         // 1. Delete Confirmation
         app.mode = InputMode::DeleteConfirmation;
@@ -224,7 +223,7 @@ mod tests {
     fn test_draw_filter_bar() {
         let backend = TestBackend::new(100, 20);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
 
         app.filter_query = "urgent".into();
         terminal.draw(|f| draw(f, &mut app)).unwrap();

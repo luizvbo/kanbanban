@@ -7,6 +7,13 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use tempfile::NamedTempFile;
 
+pub(crate) fn fingerprint_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Represents a label attached to a card.
 /// Tags can have an optional color. if None, the app looks up
 /// the color in the global `known_tags` list.
@@ -145,14 +152,20 @@ impl Default for KanbanData {
 
 impl KanbanData {
     pub fn load(path: &PathBuf) -> Result<Self> {
+        Self::load_with_fingerprint(path).map(|(data, _fingerprint)| data)
+    }
+
+    pub(crate) fn load_with_fingerprint(path: &PathBuf) -> Result<(Self, Option<u64>)> {
         if !path.exists() {
-            return Ok(Self::default());
+            return Ok((Self::default(), None));
         }
-        let content = fs::read_to_string(path).context("Failed to read data file")?;
+        let bytes = fs::read(path).context("Failed to read data file")?;
+        let fingerprint = Some(fingerprint_bytes(&bytes));
+        let content = std::str::from_utf8(&bytes).context("Data file is not valid UTF-8")?;
         if content.trim().is_empty() {
-            return Ok(Self::default());
+            return Ok((Self::default(), fingerprint));
         }
-        let mut data = serde_yaml::from_str::<KanbanData>(&content)
+        let mut data = serde_yaml::from_str::<KanbanData>(content)
             .with_context(|| format!("Failed to parse data file {:?}", path))?;
 
         // The UI only supports one project. Reject extra projects instead of
@@ -163,11 +176,16 @@ impl KanbanData {
         if data.projects.is_empty() {
             data.projects = Self::default().projects;
         }
-        Ok(data)
+        Ok((data, fingerprint))
     }
 
     pub fn save(&self, path: &PathBuf) -> Result<()> {
+        self.save_with_fingerprint(path).map(|_fingerprint| ())
+    }
+
+    pub(crate) fn save_with_fingerprint(&self, path: &PathBuf) -> Result<u64> {
         let content = serde_yaml::to_string(self).context("Failed to serialize data")?;
+        let fingerprint = fingerprint_bytes(content.as_bytes());
         // Write to a unique temp file in the same directory, then atomically
         // rename it over the target. NamedTempFile never follows a pre-existing
         // symlink and starts owner-only on Unix.
@@ -195,7 +213,7 @@ impl KanbanData {
         if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
-        Ok(())
+        Ok(fingerprint)
     }
 
     /// Resolves a tag's color using a hierarchy:
@@ -295,6 +313,21 @@ mod tests {
             color: None,
         };
         assert_eq!(data.get_tag_color(&unknown_tag), Color::White);
+    }
+
+    #[test]
+    fn test_save_and_load_fingerprints_match_exact_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kbb.yaml");
+        let data = KanbanData::default();
+
+        let save_fingerprint = data.save_with_fingerprint(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(save_fingerprint, fingerprint_bytes(&bytes));
+
+        let (loaded, load_fingerprint) = KanbanData::load_with_fingerprint(&path).unwrap();
+        assert_eq!(load_fingerprint, Some(fingerprint_bytes(&bytes)));
+        assert_eq!(loaded.projects[0].name, data.projects[0].name);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::app::state::char_width;
 use crate::domain::kanban::KanbanData;
 use crate::ui::widgets::parse_markdown;
 use crate::{app::App, domain::kanban::Card};
@@ -9,15 +10,17 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Paragraph, Wrap},
 };
 
-// Helper to safely truncate string by visual width (char count)
+// Helper to safely truncate string by visual width (terminal columns)
 fn safe_truncate(s: &str, max_width: usize) -> (String, String) {
     let mut split_idx = 0;
+    let mut width = 0;
 
-    for (width, (i, c)) in s.char_indices().enumerate() {
-        // for (i, c) in s.char_indices() {
-        if width >= max_width {
+    for (i, c) in s.char_indices() {
+        let c_width = char_width(c);
+        if width + c_width > max_width {
             break;
         }
+        width += c_width;
         split_idx = i + c.len_utf8();
     }
 
@@ -310,7 +313,7 @@ pub fn draw_card(f: &mut Frame, card: &Card, area: Rect, is_selected: bool, data
         }
 
         let content = span.content.as_ref();
-        let span_len = content.chars().count();
+        let span_len = content.chars().map(char_width).sum::<usize>();
 
         let available = if line_count == 1 {
             max_width.saturating_sub(suffix_len)
@@ -347,7 +350,7 @@ pub fn draw_card(f: &mut Frame, card: &Card, area: Rect, is_selected: bool, data
 
             // Safe truncate for the next line part as well
             let (keep_next, _) = safe_truncate(&rest, next_avail);
-            current_width = keep_next.chars().count();
+            current_width = keep_next.chars().map(char_width).sum();
             current_line_spans.push(Span::styled(keep_next, span.style));
         }
     }
@@ -357,7 +360,7 @@ pub fn draw_card(f: &mut Frame, card: &Card, area: Rect, is_selected: bool, data
     }
 
     // Append suffix logic
-    let raw_desc_len: usize = card.description.len();
+    let raw_desc_len: usize = card.description.chars().map(char_width).sum();
     let rendered_len: usize = lines_to_draw.iter().map(|l| l.width()).sum();
 
     if lines_to_draw.len() == 2 || raw_desc_len > rendered_len + 5 {
@@ -394,6 +397,11 @@ mod tests {
         let (k, r) = safe_truncate("• List", 1);
         assert_eq!(k, "•"); // Should not panic
         assert_eq!(r, " List");
+
+        // Wide characters count as two terminal columns and are never split.
+        let (k, r) = safe_truncate("ＡＡB", 3);
+        assert_eq!(k, "Ａ");
+        assert_eq!(r, "ＡB");
 
         // Test Boundary
         let (k, r) = safe_truncate("ABC", 3);

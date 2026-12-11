@@ -232,6 +232,11 @@ pub fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             format!(" {} ", app.status_message.as_deref().unwrap_or("Error")),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )
+    } else if let Some(error) = &app.save_error {
+        (
+            format!(" {} ", error),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )
     } else if app.mode == InputMode::Filter || !app.filter_query.is_empty() {
         (
             format!(" FILTER: {} ", app.filter_query),

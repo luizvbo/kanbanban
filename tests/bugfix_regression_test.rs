@@ -816,3 +816,202 @@ fn test_word_wrapped_detail_bottom_shows_tail() {
         "word-wrapped tail must be visible"
     );
 }
+
+#[test]
+fn test_transient_status_does_not_hide_save_error() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("missing").join("kbb.yaml");
+    let mut app = App::new(path).unwrap();
+    app.start_new_card();
+    app.edit_state.as_mut().unwrap().title = "Unsaved".into();
+    app.save_edit();
+    assert!(app.dirty_file);
+
+    app.filter_query = "active".into();
+    app.move_card_up();
+
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| kanbanban::ui::draw(f, &mut app)).unwrap();
+    let content = buffer_text(terminal.backend().buffer());
+    assert!(
+        content.contains("Error saving"),
+        "transient status must not hide the persistent save error"
+    );
+}
+
+#[test]
+fn test_filtered_category_clear_does_not_create_search_text() {
+    let (mut app, _dir) = create_app();
+    app.data.known_categories.push(Tag {
+        name: "Work".into(),
+        color: None,
+    });
+    app.data.projects[0].columns[0].cards.push(Card {
+        category: Some("Work".into()),
+        ..card("T")
+    });
+    app.start_edit_card();
+    app.open_selector(SelectorType::Category);
+    app.selector_state.as_mut().unwrap().search_query = "work".into();
+    app.selector_toggle_or_create();
+    assert!(
+        app.selector_state
+            .as_ref()
+            .unwrap()
+            .selected_items
+            .is_empty()
+    );
+
+    app.selector_confirm();
+
+    assert_eq!(app.edit_state.as_ref().unwrap().category, "");
+    assert!(
+        !app.data.known_categories.iter().any(|c| c.name == "work"),
+        "clearing a filtered category must not create the lowercase search text"
+    );
+}
+
+#[test]
+fn test_tab_to_category_is_not_hidden_text_input() {
+    let (mut app, _dir) = create_app();
+    app.start_new_card();
+
+    process_event(&mut app, key(KeyCode::Enter)).unwrap();
+    process_event(&mut app, key(KeyCode::Tab)).unwrap();
+    assert_eq!(
+        app.edit_state.as_ref().unwrap().focused_field,
+        EditField::Category
+    );
+
+    process_event(&mut app, key(KeyCode::Char('x'))).unwrap();
+    assert_eq!(app.edit_state.as_ref().unwrap().category, "");
+
+    process_event(&mut app, key(KeyCode::Char('j'))).unwrap();
+    assert_eq!(
+        app.edit_state.as_ref().unwrap().focused_field,
+        EditField::Tags,
+        "j must keep navigating while the selector-only Category field is focused"
+    );
+}
+
+#[test]
+fn test_ctrl_modified_keys_do_not_trigger_normal_mode_actions() {
+    let (mut app, _dir) = create_app();
+
+    process_event(&mut app, key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)).unwrap();
+    assert_eq!(app.mode, InputMode::Normal, "Ctrl+C must not open a modal");
+
+    process_event(&mut app, key_mod(KeyCode::Char('q'), KeyModifiers::CONTROL)).unwrap();
+    assert!(!app.should_quit, "Ctrl+Q must not quit");
+
+    process_event(&mut app, key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL)).unwrap();
+    assert_eq!(
+        app.mode,
+        InputMode::Normal,
+        "Ctrl+D must not open delete confirmation"
+    );
+}
+
+#[test]
+fn test_reload_snaps_selection_to_visible_filtered_card() {
+    let (mut app, _dir) = create_app();
+    let col = &mut app.data.projects[0].columns[0];
+    col.cards.push(card("first"));
+    col.cards.push(card("second"));
+    let path = app.filepath.clone();
+    app.data.save(&path).unwrap();
+
+    app.filter_query = "second".into();
+    app.reload_from_disk();
+
+    assert_eq!(app.current_col_idx, 0);
+    assert_eq!(
+        app.current_card_idx, 1,
+        "reload must move selection off a card hidden by the active filter"
+    );
+}
+
+fn external_project_yaml(name: &str) -> String {
+    format!("projects:\n- name: {name}\n  columns: []\nknown_tags: []\nknown_categories: []\n")
+}
+
+fn trigger_save_conflict(app: &mut App) {
+    assert!(app.save_with_feedback());
+    std::fs::write(&app.filepath, external_project_yaml("External")).unwrap();
+    app.prompt_input = "Mine".into();
+    app.confirm_rename_project();
+    assert_eq!(app.mode, InputMode::SaveConflict);
+}
+
+#[test]
+fn test_quit_confirmation_key_handling() {
+    let (mut app, _dir) = create_app();
+    app.dirty_file = true;
+    app.mode = InputMode::QuitConfirmation;
+    process_event(&mut app, key(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, InputMode::Normal);
+    assert!(!app.should_quit);
+
+    app.mode = InputMode::QuitConfirmation;
+    process_event(&mut app, key(KeyCode::Char('d'))).unwrap();
+    assert!(app.should_quit);
+
+    let (mut app, _dir) = create_app();
+    app.dirty_file = true;
+    app.mode = InputMode::QuitConfirmation;
+    process_event(&mut app, key(KeyCode::Char('y'))).unwrap();
+    assert!(app.should_quit, "successful retry must quit");
+    assert!(!app.dirty_file);
+
+    let (mut app, _dir) = create_app();
+    assert!(app.save_with_feedback());
+    std::fs::write(&app.filepath, external_project_yaml("External")).unwrap();
+    app.dirty_file = true;
+    app.mode = InputMode::QuitConfirmation;
+    process_event(&mut app, key(KeyCode::Char('y'))).unwrap();
+    assert_eq!(app.mode, InputMode::SaveConflict);
+    assert!(!app.should_quit);
+}
+
+#[test]
+fn test_save_conflict_reload_and_escape_keys() {
+    let (mut app, _dir) = create_app();
+    trigger_save_conflict(&mut app);
+    process_event(&mut app, key(KeyCode::Char('r'))).unwrap();
+    assert_eq!(app.mode, InputMode::Normal);
+    assert_eq!(app.data.projects[0].name, "External");
+    assert!(!app.dirty_file);
+
+    let (mut app, _dir) = create_app();
+    trigger_save_conflict(&mut app);
+    std::fs::write(&app.filepath, "projects: [invalid").unwrap();
+    process_event(&mut app, key(KeyCode::Char('r'))).unwrap();
+    assert_eq!(
+        app.mode,
+        InputMode::SaveConflict,
+        "failed reload must leave the conflict modal open"
+    );
+    assert!(app.status_is_error);
+
+    let (mut app, _dir) = create_app();
+    trigger_save_conflict(&mut app);
+    process_event(&mut app, key(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, InputMode::Normal);
+    assert!(app.dirty_file, "escaping must not discard unsaved state");
+}
+
+#[test]
+fn test_save_conflict_overwrite_key() {
+    let (mut app, _dir) = create_app();
+    trigger_save_conflict(&mut app);
+    process_event(&mut app, key(KeyCode::Char('o'))).unwrap();
+    assert_eq!(app.mode, InputMode::Normal);
+    assert!(!app.dirty_file);
+    assert!(
+        std::fs::read_to_string(&app.filepath)
+            .unwrap()
+            .contains("Mine")
+    );
+}

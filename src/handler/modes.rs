@@ -5,6 +5,9 @@ use crate::app::{App, InputMode};
 
 /// Reacts to keyboard input when the app is in 'Normal' mode (navigating the board).
 pub fn handle_normal(app: &mut App, key: KeyEvent) {
+    if !is_text_input(&key) {
+        return;
+    }
     match key.code {
         KeyCode::Char('q') => {
             if app.dirty_file {
@@ -138,7 +141,9 @@ pub fn handle_editing(app: &mut App, key: KeyEvent) {
     let is_field_active = app
         .edit_state
         .as_ref()
-        .map(|s| s.is_editing_field)
+        .map(|s| {
+            s.is_editing_field && !matches!(s.focused_field, EditField::Category | EditField::Tags)
+        })
         .unwrap_or(false);
 
     let focused = app.get_focused_field();

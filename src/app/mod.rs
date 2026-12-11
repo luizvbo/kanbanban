@@ -1,20 +1,19 @@
 pub mod state;
 
 use crate::app::state::{EditField, EditState, SelectorState, SelectorType};
-use crate::domain::kanban::{Column, KanbanData, Project, Tag};
+use crate::domain::kanban::{Column, KanbanData, Project, Tag, fingerprint_bytes};
 use anyhow::Result;
-use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 static EDITOR_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Builds the external editor command. `$EDITOR` may contain arguments
-/// (e.g. "code --wait" or "emacs -nw"), so it is split into program + args
-/// instead of being used verbatim as a binary name.
-fn build_editor_command(editor: &str, file: &std::path::Path) -> Option<std::process::Command> {
-    let mut parts = editor.split_whitespace();
+/// (e.g. "code --wait" or "emacs -nw") and shell-style quoted paths,
+/// so it is split into program + args instead of being used verbatim.
+fn build_editor_command(editor: &str, file: &Path) -> Option<std::process::Command> {
+    let mut parts = shell_words::split(editor).ok()?.into_iter();
     let program = parts.next()?;
     let mut cmd = std::process::Command::new(program);
     cmd.args(parts).arg(file);
@@ -36,14 +35,22 @@ fn editor_exited_successfully(editor: &str, file: &std::path::Path) -> bool {
 ///
 /// Returns the path and the open handle (still at offset 0).
 fn create_secure_temp_file(initial_content: &str) -> Option<(PathBuf, std::fs::File)> {
+    create_secure_temp_file_in(&std::env::temp_dir(), initial_content, || {
+        EDITOR_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    })
+}
+
+fn create_secure_temp_file_in(
+    temp_dir: &Path,
+    initial_content: &str,
+    mut next_unique: impl FnMut() -> u64,
+) -> Option<(PathBuf, std::fs::File)> {
     use std::io::Write;
-    let mut temp_file = std::env::temp_dir();
     for _ in 0..16 {
-        let unique = EDITOR_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        temp_file.push(format!(
+        let temp_file = temp_dir.join(format!(
             "kanbanban_edit_{}_{}.md",
             std::process::id(),
-            unique
+            next_unique()
         ));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -52,18 +59,12 @@ fn create_secure_temp_file(initial_content: &str) -> Option<(PathBuf, std::fs::F
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        match options.open(&temp_file) {
-            Ok(mut file) => {
-                if file.write_all(initial_content.as_bytes()).is_ok() {
-                    return Some((temp_file, file));
-                }
-                drop(file);
-                let _ = std::fs::remove_file(&temp_file);
-                temp_file.pop();
+        if let Ok(mut file) = options.open(&temp_file) {
+            if file.write_all(initial_content.as_bytes()).is_ok() {
+                return Some((temp_file, file));
             }
-            Err(_) => {
-                temp_file.pop();
-            }
+            drop(file);
+            let _ = std::fs::remove_file(&temp_file);
         }
     }
     None
@@ -133,6 +134,8 @@ pub struct App {
     pub dirty_file: bool,
     /// True when the status message is an error that must stay visible
     pub status_is_error: bool,
+    /// Persistence error that must survive later transient status messages
+    pub save_error: Option<String>,
     /// Hash of the file contents after load or the last successful save
     pub file_fingerprint: Option<u64>,
 
@@ -161,8 +164,7 @@ impl App {
     /// Initializes a new App instance by loading data from the provided path.
     /// If the file doesn't exist, it initializes with default Kanban board structure.
     pub fn new(filepath: PathBuf) -> Result<Self> {
-        let data = KanbanData::load(&filepath)?;
-        let file_fingerprint = Self::fingerprint_path(&filepath);
+        let (data, file_fingerprint) = KanbanData::load_with_fingerprint(&filepath)?;
         Ok(Self {
             data,
             filepath,
@@ -182,6 +184,7 @@ impl App {
             should_redraw: false,
             dirty_file: false,
             status_is_error: false,
+            save_error: None,
             file_fingerprint,
         })
     }
@@ -204,16 +207,8 @@ impl App {
         &mut self.data.projects[self.current_project_idx]
     }
 
-    fn fingerprint_bytes(bytes: &[u8]) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut hasher);
-        hasher.finish()
-    }
-
     fn fingerprint_path(path: &PathBuf) -> Option<u64> {
-        std::fs::read(path)
-            .ok()
-            .map(|b| Self::fingerprint_bytes(&b))
+        std::fs::read(path).ok().map(|b| fingerprint_bytes(&b))
     }
 
     fn disk_changed(&self) -> bool {
@@ -239,23 +234,25 @@ impl App {
     fn save_with_feedback_inner(&mut self, overwrite_external: bool) -> bool {
         self.dirty_file = true;
         if !overwrite_external && self.disk_changed() {
-            self.set_status(
-                "Error saving: board file changed outside kbb".to_string(),
-                true,
-            );
+            let message = "Error saving: board file changed outside kbb".to_string();
+            self.save_error = Some(message.clone());
+            self.set_status(message, true);
             self.mode = InputMode::SaveConflict;
             return false;
         }
 
-        match self.data.save(&self.filepath) {
-            Ok(_) => {
-                self.file_fingerprint = Self::fingerprint_path(&self.filepath);
+        match self.data.save_with_fingerprint(&self.filepath) {
+            Ok(fingerprint) => {
+                self.file_fingerprint = Some(fingerprint);
                 self.dirty_file = false;
+                self.save_error = None;
                 self.set_status("Saved successfully".to_string(), false);
                 true
             }
             Err(e) => {
-                self.set_status(format!("Error saving: {}", e), true);
+                let message = format!("Error saving: {}", e);
+                self.save_error = Some(message.clone());
+                self.set_status(message, true);
                 false
             }
         }
@@ -268,13 +265,15 @@ impl App {
     }
 
     pub fn reload_from_disk(&mut self) {
-        match KanbanData::load(&self.filepath) {
-            Ok(data) => {
+        match KanbanData::load_with_fingerprint(&self.filepath) {
+            Ok((data, fingerprint)) => {
                 self.data = data;
-                self.file_fingerprint = Self::fingerprint_path(&self.filepath);
+                self.file_fingerprint = fingerprint;
                 self.dirty_file = false;
+                self.save_error = None;
                 self.current_col_idx = 0;
                 self.current_card_idx = 0;
+                self.snap_selection_to_visible();
                 self.edit_state = None;
                 self.selector_state = None;
                 self.mode = InputMode::Normal;
@@ -466,6 +465,43 @@ impl App {
     /// Spawns an external editor (Vim/Nano) to edit the card's long-form description.
     /// This method suspends the TUI, runs the editor process, and resumes the TUI.
     pub fn open_external_editor(&mut self) {
+        #[cfg(not(test))]
+        {
+            use crossterm::{
+                cursor, execute,
+                terminal::{EnterAlternateScreen, LeaveAlternateScreen},
+            };
+
+            let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
+            self.open_external_editor_with_runner(&editor, |file| {
+                let _ = crossterm::terminal::disable_raw_mode();
+                let _ = execute!(std::io::stdout(), LeaveAlternateScreen, cursor::Show);
+                let success = editor_exited_successfully(&editor, file);
+                let _ = execute!(std::io::stdout(), EnterAlternateScreen, cursor::Hide);
+                let _ = crossterm::terminal::enable_raw_mode();
+                success
+            });
+        }
+
+        #[cfg(test)]
+        {
+            self.open_external_editor_with_runner("test-editor", |file| {
+                use std::fs::OpenOptions;
+                use std::io::Write;
+                if let Ok(mut output) = OpenOptions::new().append(true).open(file) {
+                    let _ = writeln!(output, "\n[Edited Externally]");
+                    let _ = output.sync_all();
+                }
+                true
+            });
+        }
+    }
+
+    fn open_external_editor_with_runner(
+        &mut self,
+        editor: &str,
+        run_editor: impl FnOnce(&Path) -> bool,
+    ) {
         // Validation: Editor is only available in Editing mode (focused on Description) or View mode.
         if self.mode == InputMode::Editing {
             if let Some(state) = &self.edit_state
@@ -499,39 +535,12 @@ impl App {
         };
         drop(file);
 
-        // TUI Suspension block (not compiled during unit tests)
-        #[cfg(not(test))]
-        {
-            use crossterm::{
-                cursor, execute,
-                terminal::{EnterAlternateScreen, LeaveAlternateScreen},
-            };
-
-            let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
-            let _ = crossterm::terminal::disable_raw_mode();
-            let _ = execute!(std::io::stdout(), LeaveAlternateScreen, cursor::Show);
-            let success = editor_exited_successfully(&editor, &temp_file);
-            let _ = execute!(std::io::stdout(), EnterAlternateScreen, cursor::Hide);
-            let _ = crossterm::terminal::enable_raw_mode();
-
-            // Signal main loop to clear artifacts
-            self.should_redraw = true;
-
-            if !success {
-                self.set_status(format!("Editor failed or was aborted: {editor}"), false);
-                let _ = std::fs::remove_file(&temp_file);
-                return;
-            }
-        }
-
-        #[cfg(test)]
-        {
-            use std::fs::OpenOptions;
-            use std::io::Write;
-            if let Ok(mut file) = OpenOptions::new().append(true).open(&temp_file) {
-                let _ = writeln!(file, "\n[Edited Externally]");
-                let _ = file.sync_all();
-            }
+        let success = run_editor(&temp_file);
+        self.should_redraw = true;
+        if !success {
+            self.set_status(format!("Editor failed or was aborted: {editor}"), false);
+            let _ = std::fs::remove_file(&temp_file);
+            return;
         }
 
         // Read updated content back into the app state
@@ -917,8 +926,7 @@ impl App {
 
             let text = match state.focused_field {
                 EditField::Title => &mut state.title,
-                EditField::Category => &mut state.category,
-                EditField::Tags => return,
+                EditField::Category | EditField::Tags => return,
                 EditField::DueDate => &mut state.due_date,
                 EditField::Description => &mut state.description,
             };
@@ -959,8 +967,7 @@ impl App {
 
             let text = match state.focused_field {
                 EditField::Title => &mut state.title,
-                EditField::Category => &mut state.category,
-                EditField::Tags => return,
+                EditField::Category | EditField::Tags => return,
                 EditField::DueDate => &mut state.due_date,
                 EditField::Description => &mut state.description,
             };
@@ -1221,7 +1228,9 @@ impl App {
                 SelectorType::Category => {
                     if let Some(first) = selector.selected_items.first() {
                         edit_state.category = first.clone();
-                    } else if !selector.search_query.is_empty() {
+                    } else if !selector.search_query.is_empty()
+                        && selector.get_filtered_items().is_empty()
+                    {
                         // Allow creating new category on confirm if list is empty but query exists.
                         // Register it so it gets a stable color and appears in
                         // future selector lists.
@@ -1424,10 +1433,9 @@ mod tests {
     use super::*;
 
     // Helper to create a test app in memory
-    fn create_test_app() -> App {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let path = tmp.path().to_path_buf();
-        drop(tmp);
+    fn create_test_app() -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kbb.yaml");
         let mut app = App::new(path).unwrap();
         // Clear default data for clean testing
         app.data.projects[0].columns.clear();
@@ -1441,12 +1449,12 @@ mod tests {
             cards: vec![],
             scroll_offset: 0,
         });
-        app
+        (app, dir)
     }
 
     #[test]
     fn test_external_editor_integration() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         // Add card to Col 1 (index 0)
         app.data.projects[0].columns[0].cards.push(Card {
             title: "T".into(),
@@ -1479,7 +1487,7 @@ mod tests {
 
     #[test]
     fn test_navigation_clamping() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         // Add 2 cards to Col 1
         app.data.projects[0].columns[0].cards.push(Card {
             title: "A".into(),
@@ -1514,7 +1522,7 @@ mod tests {
 
     #[test]
     fn test_move_card_right() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         let card = Card {
             title: "MoveMe".into(),
             description: "".into(),
@@ -1536,7 +1544,7 @@ mod tests {
 
     #[test]
     fn test_move_column() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         // Col 1 is index 0, Col 2 is index 1
 
         app.current_col_idx = 0;
@@ -1551,7 +1559,7 @@ mod tests {
 
     #[test]
     fn test_filtering() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         let card1 = Card {
             title: "Fix Bug".into(),
             description: "".into(),
@@ -1580,7 +1588,7 @@ mod tests {
 
     #[test]
     fn test_delete_column_logic() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         assert_eq!(app.data.projects[0].columns.len(), 2);
 
         app.current_col_idx = 0;
@@ -1611,7 +1619,7 @@ mod tests {
 
     #[test]
     fn test_text_editing_logic() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         app.start_new_card();
 
         // 1. Typing Title
@@ -1654,7 +1662,7 @@ mod tests {
 
     #[test]
     fn test_column_operations() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
 
         // New Column
         app.start_new_column();
@@ -1675,7 +1683,7 @@ mod tests {
 
     #[test]
     fn test_tag_selector_logic() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         app.start_new_card();
         app.open_selector(SelectorType::Tag);
 
@@ -1702,7 +1710,7 @@ mod tests {
 
     #[test]
     fn test_card_movement_vertical_boundaries() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         // Add 3 cards
         let col = &mut app.data.projects[0].columns[0];
         col.cards.push(Card {
@@ -1752,7 +1760,7 @@ mod tests {
 
     #[test]
     fn test_card_movement_horizontal_boundaries() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
 
         // create_test_app initializes columns as empty.
         app.data.projects[0].columns[0].cards.push(Card {
@@ -1779,7 +1787,7 @@ mod tests {
 
     #[test]
     fn test_cycle_edit_field_reverse() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         app.start_new_card();
 
         // Default is Title
@@ -1804,7 +1812,7 @@ mod tests {
 
     #[test]
     fn test_view_scrolling() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         app.open_detail_view();
 
         assert_eq!(app.view_scroll_y, 0);
@@ -1821,7 +1829,7 @@ mod tests {
 
     #[test]
     fn test_delete_empty_column_guard() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         // Clear all columns
         app.data.projects[0].columns.clear();
 
@@ -1832,7 +1840,7 @@ mod tests {
 
     #[test]
     fn test_cursor_movement_all_fields() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         app.start_new_card();
 
         // Helper to test a specific field
@@ -1869,9 +1877,8 @@ mod tests {
             assert_eq!(app.edit_state.as_ref().unwrap().cursor_position, 0);
         }
 
-        // Test all text fields to hit all match arms
+        // Test all direct-text fields; Category and Tags are selector-only.
         test_field(&mut app, EditField::Title);
-        test_field(&mut app, EditField::Category);
         test_field(&mut app, EditField::DueDate);
 
         // Description is special (multiline)
@@ -1882,7 +1889,7 @@ mod tests {
     fn test_external_editor_logic() {
         // We can't easily test the actual Command::spawn in unit tests without mocking,
         // but we can test the guards.
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
 
         // 1. Should fail if empty column
         app.data.projects[0].columns[0].cards.clear();
@@ -1894,8 +1901,89 @@ mod tests {
     }
 
     #[test]
+    fn test_external_editor_abort_preserves_description() {
+        let (mut app, _dir) = create_test_app();
+        app.start_new_card();
+        {
+            let state = app.edit_state.as_mut().unwrap();
+            state.focused_field = EditField::Description;
+            state.description = "Original".into();
+        }
+
+        app.open_external_editor_with_runner("broken-editor", |file| {
+            std::fs::write(file, "Partial edit").unwrap();
+            false
+        });
+
+        assert_eq!(app.edit_state.as_ref().unwrap().description, "Original");
+        assert!(
+            app.status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Editor failed or was aborted"))
+        );
+    }
+
+    #[test]
+    fn test_external_editor_read_failure_preserves_description() {
+        let (mut app, _dir) = create_test_app();
+        app.start_new_card();
+        {
+            let state = app.edit_state.as_mut().unwrap();
+            state.focused_field = EditField::Description;
+            state.description = "Original".into();
+        }
+
+        app.open_external_editor_with_runner("deleting-editor", |file| {
+            std::fs::remove_file(file).unwrap();
+            true
+        });
+
+        assert_eq!(app.edit_state.as_ref().unwrap().description, "Original");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Failed to read editor output")
+        );
+    }
+
+    #[test]
+    fn test_view_card_external_edit_reaches_save_conflict() {
+        let (mut app, _dir) = create_test_app();
+        app.data.projects[0].columns[0].cards.push(Card {
+            title: "T".into(),
+            description: "Original".into(),
+            category: None,
+            tags: vec![],
+            due_date: None,
+        });
+        assert!(app.save_with_feedback());
+        std::fs::write(
+            &app.filepath,
+            "projects:
+- name: External
+  columns: []
+known_tags: []
+known_categories: []
+",
+        )
+        .unwrap();
+
+        app.open_detail_view();
+        app.open_external_editor_with_runner("editor", |file| {
+            std::fs::write(file, "Edited externally").unwrap();
+            true
+        });
+
+        assert_eq!(app.mode, InputMode::SaveConflict);
+        assert!(app.dirty_file);
+        assert_eq!(
+            app.data.projects[0].columns[0].cards[0].description,
+            "Edited externally"
+        );
+    }
+
+    #[test]
     fn test_coverage_booster() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
 
         // 1. Test move_cursor_home/end on single line fields
         app.start_new_card();
@@ -1926,20 +2014,20 @@ mod tests {
 
         // 5. Test move_card_left/right on boundaries
         // Reset data
-        app = create_test_app();
-        app.current_col_idx = 0;
-        app.move_card_left(); // Should do nothing
-        assert_eq!(app.current_col_idx, 0);
+        let (mut fresh_app, _fresh_dir) = create_test_app();
+        fresh_app.current_col_idx = 0;
+        fresh_app.move_card_left(); // Should do nothing
+        assert_eq!(fresh_app.current_col_idx, 0);
 
-        app.current_col_idx = 1; // Last column
-        app.move_card_right(); // Should do nothing
-        assert_eq!(app.current_col_idx, 1);
+        fresh_app.current_col_idx = 1; // Last column
+        fresh_app.move_card_right(); // Should do nothing
+        assert_eq!(fresh_app.current_col_idx, 1);
 
         // 6. Test move_card_internal empty guard
-        app.data.projects[0].columns[1].cards.clear();
-        app.current_col_idx = 1;
-        app.move_card_left(); // Should return early because no cards to move
-        assert_eq!(app.data.projects[0].columns[0].cards.len(), 0); // Target unchanged
+        fresh_app.data.projects[0].columns[1].cards.clear();
+        fresh_app.current_col_idx = 1;
+        fresh_app.move_card_left(); // Should return early because no cards to move
+        assert_eq!(fresh_app.data.projects[0].columns[0].cards.len(), 0); // Target unchanged
     }
 
     #[test]
@@ -1958,8 +2046,15 @@ mod tests {
         assert_eq!(args[0], std::ffi::OsStr::new("--wait"));
         assert_eq!(args[1], path.as_os_str());
 
-        // Empty EDITOR must not panic
+        // Quoted paths containing spaces stay one program argument.
+        let cmd = build_editor_command("'/opt/my editor/bin/code' --wait", path).unwrap();
+        assert_eq!(cmd.get_program(), "/opt/my editor/bin/code");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args[0], std::ffi::OsStr::new("--wait"));
+
+        // Empty or unterminated EDITOR values must not panic
         assert!(build_editor_command("   ", path).is_none());
+        assert!(build_editor_command("'unterminated", path).is_none());
     }
 
     #[test]
@@ -1972,15 +2067,22 @@ mod tests {
 
     #[test]
     fn test_secure_temp_file_is_owner_only_and_never_clobbers() {
-        // Plant a collision at the next generated name: the temp file must
+        // Plant a collision at the first generated name: the temp file must
         // be created under a *different* name, and the existing file (which
-        // an attacker could pre-create as a symlink bait) must be untouched.
-        let next = EDITOR_TEMP_COUNTER.load(Ordering::Relaxed);
-        let collision =
-            std::env::temp_dir().join(format!("kanbanban_edit_{}_{}.md", std::process::id(), next));
+        // an attacker could pre-create as symlink bait) must be untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let collision = dir
+            .path()
+            .join(format!("kanbanban_edit_{}_0.md", std::process::id()));
         std::fs::write(&collision, "do not touch").unwrap();
 
-        let (path, file) = create_secure_temp_file("card body").expect("temp file must be created");
+        let mut next = 0;
+        let (path, file) = create_secure_temp_file_in(dir.path(), "card body", || {
+            let unique = next;
+            next += 1;
+            unique
+        })
+        .expect("temp file must be created");
         drop(file);
 
         assert_ne!(
@@ -2000,14 +2102,11 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "temp file must be owner-only, got {mode:o}");
         }
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&collision);
     }
 
     #[test]
     fn test_tag_color_fallback_integration() {
-        let mut app = create_test_app();
+        let (mut app, _dir) = create_test_app();
         // Add a tag with NO color to a card
         let tag = Tag {
             name: "GlobalTag".into(),
