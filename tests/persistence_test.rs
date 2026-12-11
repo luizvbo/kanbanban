@@ -1,10 +1,10 @@
 use kanbanban::domain::kanban::{Card, KanbanData, Tag};
-use tempfile::NamedTempFile;
+use tempfile::tempdir;
 
 #[test]
 fn test_save_and_load_cycle() {
-    let file = NamedTempFile::new().unwrap();
-    let path = file.path().to_path_buf();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("kbb.yaml");
 
     let mut data = KanbanData::default();
     data.projects[0].name = "Integration Test Board".into();

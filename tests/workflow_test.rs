@@ -3,7 +3,7 @@ use kanbanban::{
     app::{App, InputMode},
     handler::process_event,
 };
-use tempfile::NamedTempFile;
+use tempfile::tempdir;
 
 fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -12,8 +12,8 @@ fn key(code: KeyCode) -> Event {
 #[test]
 fn test_full_user_workflow() {
     // 1. Setup
-    let file = NamedTempFile::new().unwrap();
-    let path = file.path().to_path_buf();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("kbb.yaml");
     let mut app = App::new(path.clone()).unwrap();
 
     // 2. Create a New Column

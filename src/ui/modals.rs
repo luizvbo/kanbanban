@@ -25,8 +25,7 @@ pub fn soft_wrap(text: &str, max_width: usize) -> Vec<String> {
             continue;
         }
 
-        // Calculate char width (Tabs = 4, others = 1)
-        let w = if c == '\t' { 4 } else { 1 };
+        let w = crate::app::state::char_width(c);
 
         // Check if adding this character exceeds the width
         if current_width + w > max_width {
@@ -64,8 +63,9 @@ pub fn draw_input_modal(f: &mut Frame, title: &str, input: &str) {
 
     f.render_widget(input_widget, area);
 
-    // Position cursor: Area X + Border(1) + "> "(2) + Input Len
-    f.set_cursor_position((area.x + 3 + input.len() as u16, area.y + 1));
+    // Position cursor: Area X + Border(1) + "> "(2) + display width of input
+    let input_width = unicode_width::UnicodeWidthStr::width(input) as u16;
+    f.set_cursor_position((area.x + 3 + input_width, area.y + 1));
 }
 
 pub fn draw_column_delete_modal(f: &mut Frame, app: &App) {
@@ -187,15 +187,16 @@ pub fn draw_exit_confirmation(f: &mut Frame) {
     f.render_widget(paragraph, area);
 }
 
-pub fn draw_detail_view(f: &mut Frame, app: &App) {
+pub fn draw_detail_view(f: &mut Frame, app: &mut App) {
     let area = centered_rect(80, 80, f.area());
     f.render_widget(Clear, area);
 
-    let col = &app.current_project().columns[app.current_col_idx];
-    if col.cards.is_empty() {
+    let Some(col) = app.current_project().columns.get(app.current_col_idx) else {
         return;
-    }
-    let card = &col.cards[app.current_card_idx];
+    };
+    let Some(card) = col.cards.get(app.current_card_idx) else {
+        return;
+    };
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -266,14 +267,16 @@ pub fn draw_detail_view(f: &mut Frame, app: &App) {
     // 4. Separator
     f.render_widget(Block::default().borders(Borders::BOTTOM), chunks[3]);
 
-    // 5. Description
-    let markdown = parse_markdown(&card.description);
-    f.render_widget(
-        Paragraph::new(markdown)
-            .wrap(Wrap { trim: false })
-            .scroll((app.view_scroll_y, 0)),
-        chunks[4],
-    );
+    // 5. Description. Ratatui scrolls by skipping lines rather than clamping,
+    // so normalize the sentinel used by G/End against the wrapped height.
+    let description = card.description.clone();
+    let markdown = parse_markdown(&description);
+    let width = chunks[4].width.max(1);
+    let paragraph = Paragraph::new(markdown).wrap(Wrap { trim: false });
+    let visual_lines = paragraph.line_count(width) as u16;
+    let max_scroll = visual_lines.saturating_sub(chunks[4].height);
+    app.view_scroll_y = app.view_scroll_y.min(max_scroll);
+    f.render_widget(paragraph.scroll((app.view_scroll_y, 0)), chunks[4]);
 
     // 6. Footer
     f.render_widget(
@@ -392,6 +395,11 @@ pub fn draw_selector(f: &mut Frame, app: &App) {
             )));
         }
 
+        let height = chunks[1].height as usize;
+        let start = selector
+            .current_index
+            .saturating_sub(height.saturating_sub(1));
+        let items: Vec<ListItem> = items.into_iter().skip(start).collect();
         f.render_widget(List::new(items), chunks[1]);
 
         // 3. Footer Instructions
@@ -544,15 +552,17 @@ pub fn draw_edit_popup(f: &mut Frame, app: &mut App) {
             let show_cursor = state.focused_field != EditField::Tags
                 && state.focused_field != EditField::Category;
             if show_cursor {
+                // For single-line fields, get_cursor_position_2d returns the
+                // display column (handles multi-byte/wide chars correctly).
                 let (x, y) = match state.focused_field {
                     EditField::Title => (
-                        chunks[0].x + 1 + state.cursor_position as u16,
+                        chunks[0].x + 1 + state.get_cursor_position_2d(0).0,
                         chunks[0].y + 1,
                     ),
                     EditField::Category => (0, 0), // Handled by modal
                     EditField::Tags => (0, 0),     // Handled by modal
                     EditField::DueDate => (
-                        chunks[3].x + 1 + state.cursor_position as u16,
+                        chunks[3].x + 1 + state.get_cursor_position_2d(0).0,
                         chunks[3].y + 1,
                     ),
                     EditField::Description => {
@@ -568,6 +578,56 @@ pub fn draw_edit_popup(f: &mut Frame, app: &mut App) {
             }
         }
     }
+}
+
+pub fn draw_quit_confirmation(f: &mut Frame) {
+    let area = centered_rect(45, 22, f.area());
+    f.render_widget(Clear, area);
+    let text = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "Changes are not saved to disk.",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from("[Y] Retry save and quit"),
+        Line::from("[D] Discard and quit"),
+        Line::from("[Esc] Cancel"),
+    ];
+    f.render_widget(
+        Paragraph::new(text).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Unsaved Changes ")
+                .border_style(Style::default().fg(Color::Red)),
+        ),
+        area,
+    );
+}
+
+pub fn draw_save_conflict(f: &mut Frame) {
+    let area = centered_rect(55, 28, f.area());
+    f.render_widget(Clear, area);
+    let text = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "The board file changed outside kbb.",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from("[O] Overwrite the file with this board"),
+        Line::from("[R] Reload the file and discard this board"),
+        Line::from("[Esc] Cancel"),
+    ];
+    f.render_widget(
+        Paragraph::new(text).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Save Conflict ")
+                .border_style(Style::default().fg(Color::Yellow)),
+        ),
+        area,
+    );
 }
 
 pub fn draw_help_popup(f: &mut Frame, app: &App) {
@@ -632,9 +692,9 @@ pub fn draw_help_popup(f: &mut Frame, app: &App) {
         "Card Actions",
         vec![
             ("a / n", "Add New Card"),
-            ("Enter", "Edit Card"),
+            ("Enter / e / i", "Edit Card"),
             ("d", "Delete Card"),
-            ("o", "External Editor (Vim/Nano)"),
+            ("o", "External Editor (in View/Edit)"),
         ],
     );
 
@@ -662,7 +722,7 @@ pub fn draw_help_popup(f: &mut Frame, app: &App) {
     // --- Footer / Path ---
     // Added a simple separator line
     help_text.push(Line::from(Span::styled(
-        "─".repeat(area.width as usize - 4),
+        "─".repeat((area.width as usize).saturating_sub(4)),
         Style::default().fg(Color::DarkGray),
     )));
 

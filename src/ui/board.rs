@@ -1,3 +1,4 @@
+use crate::app::state::char_width;
 use crate::domain::kanban::KanbanData;
 use crate::ui::widgets::parse_markdown;
 use crate::{app::App, domain::kanban::Card};
@@ -9,15 +10,17 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Paragraph, Wrap},
 };
 
-// Helper to safely truncate string by visual width (char count)
+// Helper to safely truncate string by visual width (terminal columns)
 fn safe_truncate(s: &str, max_width: usize) -> (String, String) {
     let mut split_idx = 0;
+    let mut width = 0;
 
-    for (width, (i, c)) in s.char_indices().enumerate() {
-        // for (i, c) in s.char_indices() {
-        if width >= max_width {
+    for (i, c) in s.char_indices() {
+        let c_width = char_width(c);
+        if width + c_width > max_width {
             break;
         }
+        width += c_width;
         split_idx = i + c.len_utf8();
     }
 
@@ -35,7 +38,9 @@ fn safe_truncate(s: &str, max_width: usize) -> (String, String) {
 /// It splits the available area into equal chunks based on column count.
 pub fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
     let project_idx = app.current_project_idx;
-    let n_columns = app.data.projects[project_idx].columns.len();
+    let Some(n_columns) = app.data.projects.get(project_idx).map(|p| p.columns.len()) else {
+        return;
+    };
 
     if n_columns == 0 {
         return;
@@ -61,24 +66,11 @@ pub fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
         {
             let col = &mut app.data.projects[project_idx].columns[i];
 
-            // FIX 2: Inline the filter logic using the local `filter_query` string
-            // This avoids the "second borrow of app" error.
             let visible_indices: Vec<usize> = col
                 .cards
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| {
-                    if !has_filter {
-                        return true;
-                    }
-                    c.title.to_lowercase().contains(&filter_query)
-                        || c.category
-                            .as_ref()
-                            .is_some_and(|cat| cat.to_lowercase().contains(&filter_query))
-                        || c.tags
-                            .iter()
-                            .any(|t| t.name.to_lowercase().contains(&filter_query))
-                })
+                .filter(|(_, c)| !has_filter || c.matches_query(&filter_query))
                 .map(|(idx, _)| idx)
                 .collect();
 
@@ -88,7 +80,9 @@ pub fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
                     col.scroll_offset = selected_card_idx;
                 }
 
-                // Calculate heights to check if selected card is out of view
+                // Calculate heights to check if selected card is out of view.
+                // Only *visible* (matching) cards consume height — hidden cards
+                // are not drawn, so counting them corrupts the scroll math.
                 let block = Block::default().borders(Borders::ALL);
                 let inner_area = block.inner(col_chunks[i]);
                 let available_height = inner_area.height;
@@ -99,8 +93,8 @@ pub fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
                     let mut current_height = 0;
                     let mut selected_in_view = false;
 
-                    for (j, card) in col.cards.iter().enumerate().skip(start_draw_idx) {
-                        let card_h = get_card_height(card);
+                    for &j in visible_indices.iter().filter(|&&j| j >= start_draw_idx) {
+                        let card_h = get_card_height(&col.cards[j]);
                         if current_height + card_h > available_height {
                             break;
                         }
@@ -154,21 +148,8 @@ pub fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
         let mut y_offset = inner_area.y;
 
         for (j, card) in col.cards.iter().enumerate().skip(col.scroll_offset) {
-            // FIX 3: Use the same local filter logic here
-            if has_filter {
-                let matches = card.title.to_lowercase().contains(&filter_query)
-                    || card
-                        .category
-                        .as_ref()
-                        .is_some_and(|cat| cat.to_lowercase().contains(&filter_query))
-                    || card
-                        .tags
-                        .iter()
-                        .any(|t| t.name.to_lowercase().contains(&filter_query));
-
-                if !matches {
-                    continue;
-                }
+            if has_filter && !card.matches_query(&filter_query) {
+                continue;
             }
 
             let card_height = get_card_height(card);
@@ -196,31 +177,19 @@ pub fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
 /// This must return a consistent value to ensure the board's vertical
 /// scrolling doesn't jitter.
 pub fn get_card_height(card: &Card) -> u16 {
-    // Current design uses a fixed 2-line max for descriptions
-    // to keep the board compact.
+    // Must stay in sync with the layout constraints in `draw_card`:
+    // the meta row exists when a category OR tags are present, and the
+    // description preview always reserves exactly 2 rows.
     let mut h = 2; // Top and Bottom Borders
+    h += 1; // Title row
 
-    // 1. Title row (always 1)
-    h += 1;
-
-    // 2. Tags row
-    if !card.tags.is_empty() {
-        h += 1;
+    if card.category.is_some() || !card.tags.is_empty() {
+        h += 1; // Category + Tags row
     }
-
-    // 3. Due Date row
     if card.due_date.is_some() {
-        h += 1;
+        h += 1; // Due Date row
     }
-
-    // 4. Description Preview
-    // We now fix this to a maximum of 2 lines for the board view.
-    // If empty, we still give it 1 line for "No description" or empty space.
-    if card.description.trim().is_empty() {
-        h += 1;
-    } else {
-        h += 2;
-    }
+    h += 2; // Description preview (always 2 rows)
 
     h
 }
@@ -344,7 +313,7 @@ pub fn draw_card(f: &mut Frame, card: &Card, area: Rect, is_selected: bool, data
         }
 
         let content = span.content.as_ref();
-        let span_len = content.chars().count();
+        let span_len = content.chars().map(char_width).sum::<usize>();
 
         let available = if line_count == 1 {
             max_width.saturating_sub(suffix_len)
@@ -381,7 +350,7 @@ pub fn draw_card(f: &mut Frame, card: &Card, area: Rect, is_selected: bool, data
 
             // Safe truncate for the next line part as well
             let (keep_next, _) = safe_truncate(&rest, next_avail);
-            current_width = keep_next.chars().count();
+            current_width = keep_next.chars().map(char_width).sum();
             current_line_spans.push(Span::styled(keep_next, span.style));
         }
     }
@@ -391,7 +360,7 @@ pub fn draw_card(f: &mut Frame, card: &Card, area: Rect, is_selected: bool, data
     }
 
     // Append suffix logic
-    let raw_desc_len: usize = card.description.len();
+    let raw_desc_len: usize = card.description.chars().map(char_width).sum();
     let rendered_len: usize = lines_to_draw.iter().map(|l| l.width()).sum();
 
     if lines_to_draw.len() == 2 || raw_desc_len > rendered_len + 5 {
@@ -428,6 +397,11 @@ mod tests {
         let (k, r) = safe_truncate("• List", 1);
         assert_eq!(k, "•"); // Should not panic
         assert_eq!(r, " List");
+
+        // Wide characters count as two terminal columns and are never split.
+        let (k, r) = safe_truncate("ＡＡB", 3);
+        assert_eq!(k, "Ａ");
+        assert_eq!(r, "ＡB");
 
         // Test Boundary
         let (k, r) = safe_truncate("ABC", 3);

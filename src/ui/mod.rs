@@ -6,7 +6,8 @@ use crate::app::{App, InputMode};
 use crate::ui::board::draw_board;
 use crate::ui::modals::{
     draw_column_delete_modal, draw_delete_confirmation, draw_detail_view, draw_edit_popup,
-    draw_exit_confirmation, draw_help_popup, draw_input_modal, draw_selector,
+    draw_exit_confirmation, draw_help_popup, draw_input_modal, draw_quit_confirmation,
+    draw_save_conflict, draw_selector,
 };
 use crate::ui::widgets::draw_footer;
 use ratatui::text::{Line, Span};
@@ -30,7 +31,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ])
         .split(f.area());
 
-    let project_name = &app.current_project().name;
+    // Defensive: a hand-edited file could still yield an empty project list.
+    let project_name = app
+        .data
+        .projects
+        .get(app.current_project_idx)
+        .map(|p| p.name.as_str())
+        .unwrap_or("Untitled");
     let header = Line::from(vec![
         Span::styled(
             " KANBANBAN ",
@@ -69,6 +76,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         InputMode::ColumnNew => draw_input_modal(f, " New Column Title ", &app.prompt_input),
         InputMode::ColumnDelete => draw_column_delete_modal(f, app),
         InputMode::ViewCard => draw_detail_view(f, app),
+        InputMode::QuitConfirmation => draw_quit_confirmation(f),
+        InputMode::SaveConflict => draw_save_conflict(f),
         _ => {}
     }
 }
@@ -83,10 +92,9 @@ mod tests {
         ui::{draw, widgets::centered_fixed_rect},
     };
 
-    fn create_app() -> App {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("kbb.yaml");
-        std::mem::forget(tmp); // keep the temp directory alive for the test
+    fn create_app() -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kbb.yaml");
         let mut app = App::new(path).unwrap();
         // Setup simple state
         app.data.projects[0].name = "Test Project".into();
@@ -100,7 +108,7 @@ mod tests {
             tags: vec![],
             due_date: None,
         });
-        app
+        (app, dir)
     }
 
     // Helper to search buffer for string
@@ -122,7 +130,7 @@ mod tests {
     fn test_draw_main_board() {
         let backend = TestBackend::new(100, 20);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
 
         terminal.draw(|f| draw(f, &mut app)).unwrap();
 
@@ -144,7 +152,7 @@ mod tests {
     fn test_draw_help_popup() {
         let backend = TestBackend::new(100, 40); // Increased height for larger help menu
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
         app.mode = InputMode::Help;
 
         terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -159,7 +167,7 @@ mod tests {
     fn test_draw_edit_modal() {
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
         app.start_new_card(); // Enters Editing mode
 
         terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -175,7 +183,7 @@ mod tests {
     fn test_draw_all_modals() {
         let backend = TestBackend::new(100, 40);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
 
         // 1. Delete Confirmation
         app.mode = InputMode::DeleteConfirmation;
@@ -215,7 +223,7 @@ mod tests {
     fn test_draw_filter_bar() {
         let backend = TestBackend::new(100, 20);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
 
         app.filter_query = "urgent".into();
         terminal.draw(|f| draw(f, &mut app)).unwrap();

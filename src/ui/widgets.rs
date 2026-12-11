@@ -67,13 +67,30 @@ pub fn parse_markdown(content: &str) -> Text<'_> {
             // Normal Text
             Event::Text(t) => {
                 if in_code_block {
-                    // Render code block content
-                    current_line_spans.push(Span::styled(
-                        t.to_string(),
-                        Style::default().fg(Color::LightCyan),
-                    ));
+                    // Code block text arrives as a single event containing raw
+                    // newlines — split them into separate lines, otherwise the
+                    // whole block collapses onto one visual line.
+                    for (i, seg) in t.split('\n').enumerate() {
+                        if i > 0 {
+                            lines.push(Line::from(std::mem::take(&mut current_line_spans)));
+                        }
+                        if !seg.is_empty() {
+                            current_line_spans.push(Span::styled(
+                                seg.to_string(),
+                                Style::default().fg(Color::LightCyan),
+                            ));
+                        }
+                    }
                 } else {
-                    current_line_spans.push(Span::styled(t.to_string(), style));
+                    // Same newline handling for defensive robustness.
+                    for (i, seg) in t.split('\n').enumerate() {
+                        if i > 0 {
+                            lines.push(Line::from(std::mem::take(&mut current_line_spans)));
+                        }
+                        if !seg.is_empty() {
+                            current_line_spans.push(Span::styled(seg.to_string(), style));
+                        }
+                    }
                 }
             }
 
@@ -210,7 +227,17 @@ pub fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         .add_modifier(Modifier::BOLD);
 
     // 1. Determine Middle Content (Status or Filter)
-    let (content, style) = if app.mode == InputMode::Filter || !app.filter_query.is_empty() {
+    let (content, style) = if app.status_is_error {
+        (
+            format!(" {} ", app.status_message.as_deref().unwrap_or("Error")),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )
+    } else if let Some(error) = &app.save_error {
+        (
+            format!(" {} ", error),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )
+    } else if app.mode == InputMode::Filter || !app.filter_query.is_empty() {
         (
             format!(" FILTER: {} ", app.filter_query),
             Style::default()

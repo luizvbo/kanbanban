@@ -15,26 +15,31 @@ use kanbanban::handler;
 use kanbanban::ui;
 
 fn main() -> Result<()> {
-    // --- Setup Logging ---
-    let file_appender = tracing_appender::rolling::daily("logs", "kanbanban.log");
-    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
-
-    tracing_subscriber::fmt()
-        .with_writer(non_blocking)
-        .with_ansi(false)
-        .init();
-
-    // Hook panics to log them
+    // Restore the terminal before crashing so the user sees the normal panic message.
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        tracing::error!("Panic occurred: {:?}", info);
-        // Restore terminal before crashing so user sees the error
         let _ = disable_raw_mode();
         let _ = execute!(stdout(), LeaveAlternateScreen);
         default_panic(info);
     }));
     let args = Args::parse();
 
+    // Load the data file *before* touching the terminal so a corrupt or
+    // unreadable file exits cleanly with a normal error message.
+    let data_path = args.path.unwrap_or_else(|| PathBuf::from("kbb.yaml"));
+    let mut app = App::new(data_path)?;
+
+    // Any error inside the TUI loop must still restore the terminal —
+    // an early `?` would otherwise leave the shell in raw mode.
+    let res = run_tui(&mut app);
+
+    disable_raw_mode()?;
+    execute!(stdout(), LeaveAlternateScreen)?;
+
+    res
+}
+
+fn run_tui(app: &mut App) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -43,29 +48,50 @@ fn main() -> Result<()> {
 
     terminal.clear()?;
 
-    let data_path = args.path.unwrap_or_else(|| PathBuf::from("kbb.yaml"));
-    let mut app = App::new(data_path)?;
+    let res = event_loop(&mut terminal, app);
 
+    terminal.show_cursor()?;
+    res
+}
+
+fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut App,
+) -> Result<()> {
+    let mut redraw = true;
     loop {
-        terminal.draw(|f| {
-            ui::draw(f, &mut app);
-        })?;
+        if redraw {
+            terminal.draw(|f| {
+                ui::draw(f, app);
+            })?;
+            redraw = false;
+        }
 
-        handler::handle_events(&mut app)?;
+        if handler::handle_events(app)? {
+            redraw = true;
+        }
+
+        // Clear expired success messages once. Errors stay visible and need
+        // no timer.
+        if !app.status_is_error
+            && app
+                .status_time
+                .is_some_and(|time| time.elapsed().as_secs() >= 3)
+        {
+            app.status_message = None;
+            app.status_time = None;
+            redraw = true;
+        }
 
         if app.should_redraw {
             terminal.clear()?;
             app.should_redraw = false;
+            redraw = true;
         }
 
         if app.should_quit {
             break;
         }
     }
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-
     Ok(())
 }

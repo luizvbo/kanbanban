@@ -3,18 +3,19 @@ pub mod modes;
 use crate::app::{App, InputMode};
 use crate::handler::modes::{
     handle_column_delete, handle_column_project_rename, handle_delete_confirmation, handle_editing,
-    handle_exiting_modal, handle_filter, handle_help, handle_normal, handle_selector,
-    handle_view_card,
+    handle_exiting_modal, handle_filter, handle_help, handle_normal, handle_quit_confirmation,
+    handle_save_conflict, handle_selector, handle_view_card,
 };
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyEventKind};
 
-pub fn handle_events(app: &mut App) -> Result<()> {
+pub fn handle_events(app: &mut App) -> Result<bool> {
     if event::poll(std::time::Duration::from_millis(50))? {
         let event = event::read()?;
         process_event(app, event)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 pub fn process_event(app: &mut App, event: Event) -> Result<()> {
@@ -34,6 +35,8 @@ pub fn process_event(app: &mut App, event: Event) -> Result<()> {
                 handle_column_project_rename(app, key)
             }
             InputMode::ColumnDelete => handle_column_delete(app, key),
+            InputMode::QuitConfirmation => handle_quit_confirmation(app, key),
+            InputMode::SaveConflict => handle_save_conflict(app, key),
         }
     }
     Ok(())
@@ -49,10 +52,9 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    fn create_app() -> App {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("kbb.yaml");
-        std::mem::forget(tmp); // keep the temp directory alive for the test
+    fn create_app() -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kbb.yaml");
         let mut app = App::new(path).unwrap();
 
         // Force clean state regardless of file load result
@@ -80,7 +82,7 @@ mod tests {
         app.current_col_idx = 0;
         app.current_card_idx = 0;
 
-        app
+        (app, dir)
     }
 
     fn key(code: KeyCode) -> Event {
@@ -93,7 +95,7 @@ mod tests {
 
     #[test]
     fn test_all_normal_mode_keys() {
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
 
         // Navigation
         process_event(&mut app, key(KeyCode::Char('l'))).unwrap(); // Next col
@@ -143,7 +145,7 @@ mod tests {
 
     #[test]
     fn test_filter_mode_interaction() {
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
         app.mode = InputMode::Filter;
 
         process_event(&mut app, key(KeyCode::Char('a'))).unwrap();
@@ -158,7 +160,7 @@ mod tests {
 
     #[test]
     fn test_tag_selection_interaction() {
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
         app.start_new_card();
         app.open_selector(crate::app::state::SelectorType::Tag); // Sets mode to TagSelection
 
@@ -183,7 +185,7 @@ mod tests {
     #[test]
 
     fn test_editing_mode_interaction() {
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
         app.start_new_card();
 
         // FIX: Press Enter to switch from Navigation to Insert Mode
@@ -212,7 +214,7 @@ mod tests {
 
     #[test]
     fn test_column_delete_interaction() {
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
         app.mode = InputMode::ColumnDelete;
 
         // Cancel
@@ -227,7 +229,7 @@ mod tests {
 
     #[test]
     fn test_view_mode_interaction() {
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
         app.mode = InputMode::ViewCard;
 
         process_event(&mut app, key(KeyCode::Char('j'))).unwrap(); // Scroll down
@@ -243,7 +245,7 @@ mod tests {
     #[test]
 
     fn test_prompt_input_handling() {
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
 
         // Enter Rename Mode
         process_event(&mut app, key(KeyCode::Char('R'))).unwrap();
@@ -270,7 +272,7 @@ mod tests {
 
     #[test]
     fn test_description_esc_behavior() {
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
         app.start_new_card();
 
         // Navigate to Description
@@ -295,7 +297,7 @@ mod tests {
     #[test]
 
     fn test_vim_edit_mode_transitions() {
-        let mut app = create_app();
+        let (mut app, _dir) = create_app();
         app.start_new_card();
         // Initial State: Mode=Editing, Field=Title, is_editing_field=false
 
